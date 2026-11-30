@@ -6,7 +6,6 @@ use smithay::backend::renderer::element::surface::{
 use smithay::backend::renderer::element::utils::{
     CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
 };
-use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{ImportAll, ImportMem};
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
 use smithay::output::Output;
@@ -17,6 +16,7 @@ use smithay::wayland::session_lock::LockSurface;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use crate::backend::CompRenderer;
 use crate::drawing::PointerRenderElement;
 use crate::handlers::thumbnail_view::{Thumbnail, ThumbnailViewState};
 use crate::layout::{Slot, StackEntry, StackMode, Stacked, StackingOrder, role_slot};
@@ -40,9 +40,9 @@ pub type ThumbnailElement<R> =
     CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>;
 
 /// Concrete element type used by both backends: the compositor always renders
-/// with a `GlesRenderer`, and every element ultimately resolves to a
+/// with a `CompRenderer`, and every element ultimately resolves to a
 /// `WaylandSurfaceRenderElement`.
-pub type Element = OutputElements<GlesRenderer>;
+pub type Element = OutputElements<CompRenderer>;
 
 /// Build the full list of render elements for `output` plus the clear color,
 /// shared by every backend so the "what to draw" policy lives in one place.
@@ -53,7 +53,7 @@ pub type Element = OutputElements<GlesRenderer>;
 /// top of the stacking order, which comes from [`StackingOrder`] like hit-testing does.
 #[allow(clippy::too_many_arguments)]
 pub fn output_elements(
-    renderer: &mut GlesRenderer,
+    renderer: &mut CompRenderer,
     space: &Space<Window>,
     output: &Output,
     is_locked: bool,
@@ -156,7 +156,7 @@ fn thumbnail_geometry(
 /// `(x, y)` addresses the window geometry's top-left, so CSD shadows fall
 /// outside it.
 fn thumbnail_elements(
-    renderer: &mut GlesRenderer,
+    renderer: &mut CompRenderer,
     window: &Window,
     thumbnail: &Thumbnail,
     layer: Rectangle<i32, Logical>,
@@ -177,7 +177,7 @@ fn thumbnail_elements(
     let origin = Point::<i32, Physical>::default();
     let location = origin - geometry.loc.to_physical_precise_round(output_scale);
     window
-        .render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
+        .render_elements::<WaylandSurfaceRenderElement<CompRenderer>>(
             renderer,
             location,
             Scale::from(output_scale),
@@ -195,7 +195,7 @@ fn thumbnail_elements(
 
 /// The render elements of `surface` and its subsurfaces at `loc`.
 fn surface_tree(
-    renderer: &mut GlesRenderer,
+    renderer: &mut CompRenderer,
     surface: &WlSurface,
     loc: Point<i32, Physical>,
     scale: f64,

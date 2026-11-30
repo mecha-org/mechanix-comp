@@ -19,6 +19,7 @@ features = [
   "backend_session_libseat",
   "backend_libinput",
   "renderer_gl",
+  "renderer_etna",
   "desktop",
   "wayland_frontend",
 ]

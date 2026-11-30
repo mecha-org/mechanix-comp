@@ -8,7 +8,6 @@ use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
-use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{WinitEvent, WinitGraphicsBackend};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -16,9 +15,9 @@ use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::{IsAlive, Physical, Point, Rectangle, Transform};
 use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::backend::{Backend, Wakeups};
+use crate::backend::{Backend, CompRenderer, Wakeups};
 use crate::drawing::{PointerElement, cached_pointer_buffer};
 use crate::handlers::image_copy_capture::{OutputFrame, capture_output};
 use crate::render::{Element, OutputElements, output_elements};
@@ -28,7 +27,7 @@ use crate::state::State;
 /// captured by the redraw closure, so this only owns the graphics backend plus
 /// the cursor state (mirroring the udev backend).
 pub struct WinitData {
-    pub backend: WinitGraphicsBackend<GlesRenderer>,
+    pub backend: WinitGraphicsBackend<CompRenderer>,
     /// Loaded xcursor theme used to pick the current cursor frame.
     pub pointer_image: crate::cursor::Cursor,
     /// Cache of imported cursor frames, keyed by the raw xcursor image.
@@ -38,7 +37,7 @@ pub struct WinitData {
 }
 
 impl Backend for WinitData {
-    fn renderer(&mut self) -> &mut GlesRenderer {
+    fn renderer(&mut self) -> &mut CompRenderer {
         self.backend.renderer()
     }
 
@@ -92,7 +91,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     crate::shutdown::stop_on_signals(&event_loop);
     let display: Display<State<WinitData>> = Display::new()?;
 
-    let (backend, winit) = smithay::backend::winit::init::<GlesRenderer>()?;
+    let (backend, winit) = smithay::backend::winit::init::<CompRenderer>()?;
     let loop_handle = event_loop.handle();
     let mut state = State::new(
         &mut event_loop,
@@ -106,6 +105,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
+    info!("winit: {} renderer", state.backend_data.renderer().kind());
+
     // Disable the host compositor's cursor.
     state
         .backend_data
@@ -115,7 +116,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Advertise dmabuf feedback when a render node exists, else v3.
     let formats = state.backend_data.renderer().dmabuf_formats();
-    match crate::backend::egl_render_node(state.backend_data.renderer().egl_context().display()) {
+    match state.backend_data.renderer().render_node() {
         Some(node) => {
             let feedback = DmabufFeedbackBuilder::new(node.dev_id(), formats)
                 .build()
@@ -249,8 +250,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if icon.surface.alive() {
                             custom_elements.extend(
                                 render_elements_from_surface_tree::<
-                                    GlesRenderer,
-                                    WaylandSurfaceRenderElement<GlesRenderer>,
+                                    CompRenderer,
+                                    WaylandSurfaceRenderElement<CompRenderer>,
                                 >(
                                     renderer,
                                     &icon.surface,

@@ -52,7 +52,7 @@ use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use tracing::{error, info, warn};
 
-use crate::backend::{Backend, Wakeups, output_refresh};
+use crate::backend::{Backend, CompRenderer, Wakeups, output_refresh};
 use crate::drawing::{PointerElement, cached_pointer_buffer};
 use crate::handlers::image_copy_capture::{OutputFrame, capture_output};
 use crate::render::{Element, OutputElements, output_elements};
@@ -125,7 +125,7 @@ pub struct UdevData {
     login: LibSeatSession,
     loop_handle: LoopHandle<'static, State<UdevData>>,
     /// Shared GLES renderer, created on the first KMS card.
-    renderer: Option<GlesRenderer>,
+    renderer: Option<CompRenderer>,
     /// Card `renderer` was created on; its removal clears the renderer.
     renderer_node: Option<DrmNode>,
     devices: HashMap<DrmNode, DeviceData>,
@@ -156,7 +156,7 @@ struct RenderDmabuf {
 }
 
 impl Backend for UdevData {
-    fn renderer(&mut self) -> &mut GlesRenderer {
+    fn renderer(&mut self) -> &mut CompRenderer {
         self.renderer
             .as_mut()
             .expect("KMS renderer not initialized")
@@ -573,7 +573,7 @@ impl State<UdevData> {
         // Build the shared renderer on the first usable card. If EGL fails or is
         // software, skip this card so a later KMS card can take over.
         let render_formats = if let Some(renderer) = self.backend_data.renderer.as_mut() {
-            renderer.egl_context().dmabuf_render_formats().clone()
+            renderer.render_formats()
         } else {
             let egl_display = match unsafe { EGLDisplay::new(gbm.clone()) } {
                 Ok(display) => display,
@@ -601,12 +601,13 @@ impl State<UdevData> {
             };
             let render_formats = egl_context.dmabuf_render_formats().clone();
             let renderer = match unsafe { GlesRenderer::new(egl_context) } {
-                Ok(renderer) => renderer,
+                Ok(renderer) => CompRenderer::Gles(renderer),
                 Err(err) => {
                     warn!("Ignoring {node}: renderer init failed: {err}");
                     return Ok(());
                 }
             };
+            info!("{node}: {} renderer", renderer.kind());
 
             if self.dmabuf_global.is_none() {
                 // Import on the render node EGL uses (kmsro: not the display card).
@@ -791,7 +792,7 @@ impl State<UdevData> {
         let drm_output = match device
             .drm_output_manager
             .lock()
-            .initialize_output::<GlesRenderer, Element>(
+            .initialize_output::<CompRenderer, Element>(
                 crtc,
                 drm_mode,
                 &[connector.handle()],
@@ -1003,8 +1004,8 @@ impl State<UdevData> {
                         if icon.surface.alive() {
                             custom_elements.extend(
                                 render_elements_from_surface_tree::<
-                                    GlesRenderer,
-                                    WaylandSurfaceRenderElement<GlesRenderer>,
+                                    CompRenderer,
+                                    WaylandSurfaceRenderElement<CompRenderer>,
                                 >(
                                     renderer,
                                     &icon.surface,

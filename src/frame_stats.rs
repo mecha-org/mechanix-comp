@@ -3,6 +3,8 @@
 use std::time::{Duration, Instant};
 
 const WINDOW: Duration = Duration::from_secs(5);
+/// No present for this long: the window restarts at the next present.
+const IDLE_GAP: Duration = Duration::from_secs(1);
 
 /// Whether `MECHANIX_FRAME_STATS=1` is set; read once by the caller at startup.
 pub fn enabled_from_env() -> bool {
@@ -13,6 +15,7 @@ pub struct FrameStats {
     output: String,
     kind: &'static str,
     window_start: Instant,
+    last_present: Option<Instant>,
     presented: u32,
     render_ms: Vec<f64>,
 }
@@ -23,6 +26,7 @@ impl FrameStats {
             output,
             kind,
             window_start: start,
+            last_present: None,
             presented: 0,
             render_ms: Vec::new(),
         }
@@ -35,7 +39,15 @@ impl FrameStats {
         }
     }
 
-    pub fn record_present(&mut self, _at: Instant) {
+    pub fn record_present(&mut self, at: Instant) {
+        // After an idle gap, drop the partial window and start fresh at this present.
+        let since = self.last_present.unwrap_or(self.window_start);
+        if at.saturating_duration_since(since) > IDLE_GAP {
+            self.window_start = at;
+            self.presented = 0;
+            self.render_ms.clear();
+        }
+        self.last_present = Some(at);
         self.presented += 1;
     }
 
@@ -89,6 +101,23 @@ mod tests {
         assert!(s.take_report(t0 + Duration::from_millis(9900)).is_none());
         let line = s.take_report(t0 + Duration::from_secs(10)).unwrap();
         assert!(line.contains("presented=0"), "{line}");
+    }
+
+    #[test]
+    fn idle_gap_restarts_window() {
+        let t0 = Instant::now();
+        let mut s = stats(t0);
+        s.record_present(t0);
+        let t1 = t0 + Duration::from_secs(30);
+        // The first present after the gap must not report the idle time.
+        s.record_present(t1);
+        assert!(s.take_report(t1).is_none());
+        for i in 1..250u64 {
+            s.record_present(t1 + Duration::from_millis(i * 20));
+        }
+        let line = s.take_report(t1 + Duration::from_secs(5)).unwrap();
+        assert!(line.contains("fps=50.0"), "{line}");
+        assert!(line.contains("presented=250"), "{line}");
     }
 
     #[test]

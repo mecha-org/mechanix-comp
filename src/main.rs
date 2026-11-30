@@ -2,6 +2,7 @@ mod backend;
 mod config;
 mod cursor;
 mod drawing;
+mod frame_stats;
 mod handlers;
 mod input;
 mod layout;

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
@@ -242,6 +242,23 @@ pub struct UdevData {
     render_dmabuf: Option<RenderDmabuf>,
     /// Per-CRTC scanout feedback, keyed by (device, CRTC).
     scanout_feedbacks: HashMap<(DrmNode, crtc::Handle), DmabufFeedback>,
+    /// Per-output frame statistics; `None` unless `MECHANIX_FRAME_STATS=1` at startup.
+    frame_stats: Option<HashMap<(DrmNode, crtc::Handle), crate::frame_stats::FrameStats>>,
+}
+
+impl UdevData {
+    /// The stats for an output, created on first use. `None` when disabled.
+    fn frame_stats_for(
+        &mut self,
+        key: (DrmNode, crtc::Handle),
+        name: &str,
+    ) -> Option<&mut crate::frame_stats::FrameStats> {
+        let kind = self.renderer.as_ref()?.kind();
+        let map = self.frame_stats.as_mut()?;
+        Some(map.entry(key).or_insert_with(|| {
+            crate::frame_stats::FrameStats::new(name.to_owned(), kind, Instant::now())
+        }))
+    }
 }
 
 struct RenderDmabuf {
@@ -475,6 +492,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         pointer_images: Vec::new(),
         pointer_element: PointerElement::default(),
         repaints: HashMap::new(),
+        frame_stats: crate::frame_stats::enabled_from_env().then(HashMap::new),
         wakeups: Wakeups::new(loop_handle.clone()),
         paused: false,
         render_dmabuf: None,
@@ -1116,6 +1134,7 @@ impl State<UdevData> {
         let mut render_failed = false;
         let mut cursor_animated = false;
         let mut scanout_states: Option<RenderElementStates> = None;
+        let stats_start = self.backend_data.frame_stats.is_some().then(Instant::now);
         {
             let Some(renderer) = self.backend_data.renderer.as_mut() else {
                 return;
@@ -1264,6 +1283,17 @@ impl State<UdevData> {
             }
         }
 
+        if let Some(start) = stats_start {
+            let cpu = start.elapsed();
+            let damaged = queued;
+            if let Some(stats) = self
+                .backend_data
+                .frame_stats_for((node, crtc), &output.name())
+            {
+                stats.record_render(cpu, damaged);
+            }
+        }
+
         // Send frame callbacks once per vblank so a client cannot redraw faster than the output.
         let already_acked = self
             .backend_data
@@ -1364,6 +1394,18 @@ impl State<UdevData> {
             });
 
         if let Some(output) = self.output_for_crtc(node, crtc) {
+            if self.backend_data.frame_stats.is_some() {
+                let at = Instant::now();
+                if let Some(stats) = self
+                    .backend_data
+                    .frame_stats_for((node, crtc), &output.name())
+                {
+                    stats.record_present(at);
+                    if let Some(line) = stats.take_report(at) {
+                        info!("{line}");
+                    }
+                }
+            }
             self.lock_frame_presented(&output);
             self.send_presentation_feedback(&output, submitted, vblank, now, seq);
             // Render before releasing FIFO waiters so a resumed commit only marks damage.

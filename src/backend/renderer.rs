@@ -31,7 +31,6 @@ use smithay::wayland::compositor::SurfaceData;
 #[derive(Debug)]
 pub enum CompRenderer {
     Gles(GlesRenderer),
-    #[allow(dead_code)] // constructed once the renderer is chosen at startup
     Etna(EtnaRenderer),
 }
 
@@ -130,6 +129,45 @@ impl CompRenderer {
             CompRenderer::Etna(_) => "etna",
         }
     }
+}
+
+/// Which renderer to build at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererChoice {
+    Gles,
+    Etna,
+}
+
+/// Warning when `MECHANIX_RENDERER=etna` but there is no 2D core.
+pub const WARN_ETNA_NO_CORE: &str = "MECHANIX_RENDERER=etna but no 2D core found: using gles";
+/// Warning when `MECHANIX_RENDERER` holds anything else.
+pub const WARN_NOT_UNDERSTOOD: &str =
+    "MECHANIX_RENDERER not understood (want auto, gles or etna): using gles";
+
+/// Pick the renderer from `MECHANIX_RENDERER` (`env`) and whether an
+/// etnaviv 2D core was found. Returns the choice and the warning to log, if
+/// any. GLES is the default: only an explicit `etna` with a core picks etna.
+pub fn choose_renderer(env: Option<&str>, has_2d: bool) -> (RendererChoice, Option<&'static str>) {
+    let value = env.map(str::trim).unwrap_or("");
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("gles")
+    {
+        (RendererChoice::Gles, None)
+    } else if value.eq_ignore_ascii_case("etna") {
+        if has_2d {
+            (RendererChoice::Etna, None)
+        } else {
+            (RendererChoice::Gles, Some(WARN_ETNA_NO_CORE))
+        }
+    } else {
+        (RendererChoice::Gles, Some(WARN_NOT_UNDERSTOOD))
+    }
+}
+
+/// Whether `MECHANIX_RENDERER` asks for automatic selection (unset, empty or
+/// `auto`), for the "2D core available" hint.
+pub fn renderer_env_is_auto(env: Option<&str>) -> bool {
+    let value = env.map(str::trim).unwrap_or("");
+    value.is_empty() || value.eq_ignore_ascii_case("auto")
 }
 
 /// Dispatch `$body` on both variants of `$value`, wrapping the inner error.
@@ -694,6 +732,63 @@ mod tests {
             SwapBuffersError::from(CompError::Mismatch),
             SwapBuffersError::ContextLost(_)
         ));
+    }
+
+    #[test]
+    fn unset_and_auto_choose_gles_even_with_2d() {
+        assert_eq!(choose_renderer(None, true), (RendererChoice::Gles, None));
+        assert_eq!(choose_renderer(Some("auto"), true).0, RendererChoice::Gles);
+    }
+
+    #[test]
+    fn etna_with_core_chooses_etna() {
+        assert_eq!(
+            choose_renderer(Some(" ETNA "), true),
+            (RendererChoice::Etna, None)
+        );
+    }
+
+    #[test]
+    fn etna_without_core_falls_back_with_warning() {
+        assert_eq!(
+            choose_renderer(Some("etna"), false),
+            (
+                RendererChoice::Gles,
+                Some("MECHANIX_RENDERER=etna but no 2D core found: using gles")
+            )
+        );
+    }
+
+    #[test]
+    fn garbage_falls_back_with_warning() {
+        assert_eq!(
+            choose_renderer(Some("vulkan"), true).0,
+            RendererChoice::Gles
+        );
+        assert_eq!(
+            choose_renderer(Some("vulkan"), true).1,
+            Some("MECHANIX_RENDERER not understood (want auto, gles or etna): using gles")
+        );
+    }
+
+    #[test]
+    fn empty_is_auto_and_etna_is_not() {
+        assert_eq!(
+            choose_renderer(Some(""), false),
+            (RendererChoice::Gles, None)
+        );
+        assert!(renderer_env_is_auto(None));
+        assert!(renderer_env_is_auto(Some(" Auto ")));
+        assert!(!renderer_env_is_auto(Some("gles")));
+        assert!(!renderer_env_is_auto(Some("etna")));
+    }
+
+    #[test]
+    fn gles_forced() {
+        assert_eq!(
+            choose_renderer(Some("gles"), true),
+            (RendererChoice::Gles, None)
+        );
     }
 
     #[test]

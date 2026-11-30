@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::format::FormatSet;
-use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier};
 use smithay::backend::drm::compositor::FrameFlags;
 use smithay::backend::drm::exporter::gbm::{GbmFramebufferExporter, NodeFilter};
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
@@ -24,6 +25,7 @@ use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::etna::{EtnaRenderer, find_2d_device};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -52,6 +54,7 @@ use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use tracing::{error, info, warn};
 
+use crate::backend::renderer::{RendererChoice, choose_renderer, renderer_env_is_auto};
 use crate::backend::{Backend, CompRenderer, Wakeups, output_refresh};
 use crate::drawing::{PointerElement, cached_pointer_buffer};
 use crate::handlers::image_copy_capture::{OutputFrame, capture_output};
@@ -65,17 +68,105 @@ const SUPPORTED_FORMATS: &[Fourcc] = &[Fourcc::Argb8888, Fourcc::Xrgb8888];
 /// Concrete `DrmOutput` type: GBM allocator + framebuffer exporter, presentation
 /// feedback as per-frame user data, backed by a `DrmDeviceFd`.
 type GbmDrmOutput = DrmOutput<
-    GbmAllocator<DrmDeviceFd>,
+    SwapchainAllocator,
     GbmFramebufferExporter<DrmDeviceFd>,
     OutputPresentationFeedback,
     DrmDeviceFd,
 >;
 type GbmDrmOutputManager = DrmOutputManager<
-    GbmAllocator<DrmDeviceFd>,
+    SwapchainAllocator,
     GbmFramebufferExporter<DrmDeviceFd>,
     OutputPresentationFeedback,
     DrmDeviceFd,
 >;
+
+/// Modifiers to allocate an etna swapchain with: the explicit ones only. The
+/// etna renderer cannot bind an implicit-modifier (`Invalid`) buffer, since its
+/// layout is unknown. `DrmCompositor` asks for `[Invalid]` alone when the plane
+/// lists no modifiers but the renderer has explicit LINEAR; ask for LINEAR then.
+fn etna_swapchain_modifiers(modifiers: &[Modifier]) -> Vec<Modifier> {
+    let explicit: Vec<Modifier> = modifiers
+        .iter()
+        .copied()
+        .filter(|modifier| *modifier != Modifier::Invalid)
+        .collect();
+    if explicit.is_empty() && modifiers.contains(&Modifier::Invalid) {
+        vec![Modifier::Linear]
+    } else {
+        explicit
+    }
+}
+
+/// Swapchain allocator. For GLES it is exactly `GbmAllocator`. For etna it
+/// only hands out buffers with an explicit modifier: when
+/// `gbm_bo_create_with_modifiers2` fails, `GbmAllocator` falls back to the
+/// flags-only path whose buffers report `Invalid`, which the etna renderer
+/// refuses to bind (every frame would fail: a black screen). That fallback is
+/// redone here with the LINEAR flag and kept only if GBM reports LINEAR.
+#[derive(Debug, Clone)]
+struct SwapchainAllocator {
+    gbm: GbmAllocator<DrmDeviceFd>,
+    flags: GbmBufferFlags,
+    explicit_only: bool,
+}
+
+impl SwapchainAllocator {
+    fn new(gbm: GbmDevice<DrmDeviceFd>, flags: GbmBufferFlags, explicit_only: bool) -> Self {
+        Self {
+            gbm: GbmAllocator::new(gbm, flags),
+            flags,
+            explicit_only,
+        }
+    }
+}
+
+impl Allocator for SwapchainAllocator {
+    type Buffer = GbmBuffer;
+    type Error = std::io::Error;
+
+    fn create_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        fourcc: Fourcc,
+        modifiers: &[Modifier],
+    ) -> Result<GbmBuffer, std::io::Error> {
+        if !self.explicit_only {
+            return self.gbm.create_buffer(width, height, fourcc, modifiers);
+        }
+        let modifiers = etna_swapchain_modifiers(modifiers);
+        if modifiers.is_empty() {
+            return Err(std::io::Error::other(
+                "etna swapchain: no explicit modifier to allocate with",
+            ));
+        }
+        let buffer = self.gbm.create_buffer(width, height, fourcc, &modifiers)?;
+        if buffer.format().modifier != Modifier::Invalid {
+            return Ok(buffer);
+        }
+        drop(buffer);
+        if !modifiers.contains(&Modifier::Linear) {
+            return Err(std::io::Error::other(
+                "etna swapchain: gbm returned an implicit-modifier buffer",
+            ));
+        }
+        let bo = self.gbm.as_mut().create_buffer_object::<()>(
+            width,
+            height,
+            fourcc,
+            self.flags | GbmBufferFlags::LINEAR,
+        )?;
+        let buffer = GbmBuffer::from_bo(bo, false);
+        if buffer.format().modifier == Modifier::Linear {
+            Ok(buffer)
+        } else {
+            Err(std::io::Error::other(format!(
+                "etna swapchain: gbm LINEAR buffer reports modifier {:?}",
+                buffer.format().modifier
+            )))
+        }
+    }
+}
 
 /// Identifies which physical output a smithay `Output` belongs to, stored in the
 /// output's user data.
@@ -124,8 +215,12 @@ struct Repaint {
 pub struct UdevData {
     login: LibSeatSession,
     loop_handle: LoopHandle<'static, State<UdevData>>,
-    /// Shared GLES renderer, created on the first KMS card.
+    /// Shared renderer (GLES or etna), created on the first usable KMS card.
     renderer: Option<CompRenderer>,
+    /// Renderer picked at the first renderer creation (`MECHANIX_RENDERER`).
+    renderer_choice: Option<RendererChoice>,
+    /// The etnaviv 2D node found then, kept until the etna renderer takes it.
+    etna_device: Option<(OwnedFd, PathBuf)>,
     /// Card `renderer` was created on; its removal clears the renderer.
     renderer_node: Option<DrmNode>,
     devices: HashMap<DrmNode, DeviceData>,
@@ -370,6 +465,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         login: session,
         loop_handle: loop_handle.clone(),
         renderer: None,
+        renderer_choice: None,
+        etna_device: None,
         renderer_node: None,
         devices: HashMap::new(),
         keyboards: Vec::new(),
@@ -544,6 +641,103 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Create the GLES renderer on `node`'s GBM device; `None` (after a warning)
+/// when EGL fails or is software.
+fn create_gles_renderer(node: DrmNode, gbm: &GbmDevice<DrmDeviceFd>) -> Option<CompRenderer> {
+    let egl_display = match unsafe { EGLDisplay::new(gbm.clone()) } {
+        Ok(display) => display,
+        Err(err) => {
+            warn!("Ignoring {node}: EGL init failed: {err}");
+            return None;
+        }
+    };
+    let egl_device = EGLDevice::device_for_display(&egl_display).ok();
+    // Emulators without host GL (e.g. QEMU virtio-gpu on macOS) only have llvmpipe; let them opt in.
+    if egl_device
+        .as_ref()
+        .is_some_and(|device| device.is_software())
+        && std::env::var_os("MECHANIX_ALLOW_SOFTWARE_EGL").is_none()
+    {
+        warn!("Ignoring {node}: software EGL renderer");
+        return None;
+    }
+    let egl_context = match EGLContext::new(&egl_display) {
+        Ok(context) => context,
+        Err(err) => {
+            warn!("Ignoring {node}: EGL context failed: {err}");
+            return None;
+        }
+    };
+    match unsafe { GlesRenderer::new(egl_context) } {
+        Ok(renderer) => Some(CompRenderer::Gles(renderer)),
+        Err(err) => {
+            warn!("Ignoring {node}: renderer init failed: {err}");
+            None
+        }
+    }
+}
+
+impl UdevData {
+    /// Probe for an etnaviv 2D core and pick the renderer, once.
+    fn renderer_choice(&mut self) -> RendererChoice {
+        if let Some(choice) = self.renderer_choice {
+            return choice;
+        }
+        let env = std::env::var_os("MECHANIX_RENDERER").map(|v| v.to_string_lossy().into_owned());
+        let env = env.as_deref();
+        let found = find_2d_device().unwrap_or_else(|err| {
+            warn!("etnaviv 2D core probe failed: {err}");
+            None
+        });
+        let (choice, warning) = choose_renderer(env, found.is_some());
+        if let Some(warning) = warning {
+            warn!("{warning}");
+        }
+        if found.is_some() && renderer_env_is_auto(env) {
+            info!("2D core available; set MECHANIX_RENDERER=etna to use it");
+        }
+        if choice == RendererChoice::Etna {
+            self.etna_device = found;
+        }
+        self.renderer_choice = Some(choice);
+        choice
+    }
+
+    /// The etna renderer, if it was chosen and initialises; `None` means GLES.
+    fn create_etna_renderer(&mut self) -> Option<CompRenderer> {
+        if self.renderer_choice() != RendererChoice::Etna {
+            return None;
+        }
+        // Taken by an earlier etna renderer whose card went away: find it again.
+        let device = match self.etna_device.take() {
+            Some(device) => Some(device),
+            None => find_2d_device().unwrap_or_else(|err| {
+                warn!("etnaviv 2D core probe failed: {err}");
+                None
+            }),
+        };
+        let Some((fd, path)) = device else {
+            warn!("etnaviv 2D core gone: using gles");
+            self.renderer_choice = Some(RendererChoice::Gles);
+            return None;
+        };
+        match EtnaRenderer::new(fd) {
+            Ok(renderer) => {
+                info!("renderer: etna (2D core on {})", path.display());
+                Some(CompRenderer::Etna(renderer))
+            }
+            Err(err) => {
+                warn!(
+                    "etna renderer init failed on {}: {err}: using gles",
+                    path.display()
+                );
+                self.renderer_choice = Some(RendererChoice::Gles);
+                None
+            }
+        }
+    }
+}
+
 impl State<UdevData> {
     fn device_added(
         &mut self,
@@ -570,49 +764,28 @@ impl State<UdevData> {
         let (drm, drm_notifier) = DrmDevice::new(fd.clone(), true)?;
         let gbm = GbmDevice::new(fd)?;
 
-        // Build the shared renderer on the first usable card. If EGL fails or is
-        // software, skip this card so a later KMS card can take over.
+        // Build the shared renderer on the first usable card: etna if chosen
+        // and it initialises, else GLES. If EGL fails or is software, skip this
+        // card so a later KMS card can take over.
         let render_formats = if let Some(renderer) = self.backend_data.renderer.as_mut() {
             renderer.render_formats()
         } else {
-            let egl_display = match unsafe { EGLDisplay::new(gbm.clone()) } {
-                Ok(display) => display,
-                Err(err) => {
-                    warn!("Ignoring {node}: EGL init failed: {err}");
-                    return Ok(());
-                }
+            let renderer = match self.backend_data.create_etna_renderer() {
+                Some(renderer) => renderer,
+                None => match create_gles_renderer(node, &gbm) {
+                    Some(renderer) => {
+                        info!("renderer: gles");
+                        renderer
+                    }
+                    None => return Ok(()),
+                },
             };
-            let egl_device = EGLDevice::device_for_display(&egl_display).ok();
-            // Emulators without host GL (e.g. QEMU virtio-gpu on macOS) only have llvmpipe; let them opt in.
-            if egl_device
-                .as_ref()
-                .is_some_and(|device| device.is_software())
-                && std::env::var_os("MECHANIX_ALLOW_SOFTWARE_EGL").is_none()
-            {
-                warn!("Ignoring {node}: software EGL renderer");
-                return Ok(());
-            }
-            let egl_context = match EGLContext::new(&egl_display) {
-                Ok(context) => context,
-                Err(err) => {
-                    warn!("Ignoring {node}: EGL context failed: {err}");
-                    return Ok(());
-                }
-            };
-            let render_formats = egl_context.dmabuf_render_formats().clone();
-            let renderer = match unsafe { GlesRenderer::new(egl_context) } {
-                Ok(renderer) => CompRenderer::Gles(renderer),
-                Err(err) => {
-                    warn!("Ignoring {node}: renderer init failed: {err}");
-                    return Ok(());
-                }
-            };
-            info!("{node}: {} renderer", renderer.kind());
+            let render_formats = renderer.render_formats();
 
             if self.dmabuf_global.is_none() {
-                // Import on the render node EGL uses (kmsro: not the display card).
-                let import_node = egl_device
-                    .and_then(|device| device.try_get_render_node().ok().flatten())
+                // Import on the renderer's render node (kmsro: not the display card).
+                let import_node = renderer
+                    .render_node()
                     .or_else(|| node.node_with_type(NodeType::Render).and_then(|r| r.ok()))
                     .unwrap_or(node);
                 let dmabuf_formats = renderer.dmabuf_formats();
@@ -669,9 +842,11 @@ impl State<UdevData> {
             },
         )?;
 
-        let allocator = GbmAllocator::new(
+        let explicit_only = matches!(self.backend_data.renderer, Some(CompRenderer::Etna(_)));
+        let allocator = SwapchainAllocator::new(
             gbm.clone(),
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            explicit_only,
         );
         let exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::All);
 
@@ -1242,5 +1417,36 @@ impl State<UdevData> {
             .outputs()
             .find(|output| output.user_data().get() == Some(&key))
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::etna_swapchain_modifiers;
+    use smithay::backend::allocator::Modifier;
+
+    #[test]
+    fn etna_swapchain_drops_implicit_modifier() {
+        assert_eq!(
+            etna_swapchain_modifiers(&[Modifier::Invalid, Modifier::Linear]),
+            vec![Modifier::Linear]
+        );
+    }
+
+    #[test]
+    fn etna_swapchain_maps_implicit_only_to_linear() {
+        assert_eq!(
+            etna_swapchain_modifiers(&[Modifier::Invalid]),
+            vec![Modifier::Linear]
+        );
+    }
+
+    #[test]
+    fn etna_swapchain_keeps_explicit_modifiers() {
+        assert_eq!(
+            etna_swapchain_modifiers(&[Modifier::Linear]),
+            vec![Modifier::Linear]
+        );
+        assert!(etna_swapchain_modifiers(&[]).is_empty());
     }
 }

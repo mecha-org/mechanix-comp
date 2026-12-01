@@ -254,9 +254,12 @@ impl UdevData {
     ) -> Option<&mut crate::frame_stats::FrameStats> {
         let kind = self.renderer.as_ref()?.kind();
         let map = self.frame_stats.as_mut()?;
-        Some(map.entry(key).or_insert_with(|| {
+        let stats = map.entry(key).or_insert_with(|| {
             crate::frame_stats::FrameStats::new(name.to_owned(), kind, Instant::now())
-        }))
+        });
+        // The renderer can change after the stats were created (a card going away).
+        stats.set_kind(kind);
+        Some(stats)
     }
 }
 

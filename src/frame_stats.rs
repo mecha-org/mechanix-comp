@@ -32,6 +32,11 @@ impl FrameStats {
         }
     }
 
+    /// Relabel the reports with the renderer now in use.
+    pub fn set_kind(&mut self, kind: &'static str) {
+        self.kind = kind;
+    }
+
     /// Wall time of `render_frame` + `queue_frame`; only frames with damage count.
     pub fn record_render(&mut self, cpu: Duration, damaged: bool) {
         if damaged {
@@ -151,6 +156,15 @@ mod tests {
         let p95 = get("render_ms_p95=");
         assert!((50.0..=51.0).contains(&p50), "{line}");
         assert!((95.0..=96.0).contains(&p95), "{line}");
+    }
+
+    #[test]
+    fn set_kind_relabels_next_report() {
+        let t0 = Instant::now();
+        let mut s = stats(t0);
+        s.set_kind("etna");
+        let line = s.take_report(t0 + Duration::from_secs(5)).unwrap();
+        assert!(line.contains(" renderer=etna "), "{line}");
     }
 
     #[test]

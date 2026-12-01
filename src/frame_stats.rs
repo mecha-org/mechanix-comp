@@ -150,7 +150,14 @@ mod tests {
         s.record_render(Duration::from_millis(900), false);
         let line = s.take_report(t0 + Duration::from_secs(5)).unwrap();
         let get = |key: &str| -> f64 {
-            line.split(key).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+            line.split(key)
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
         };
         let p50 = get("render_ms_p50=");
         let p95 = get("render_ms_p95=");

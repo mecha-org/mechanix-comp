@@ -167,49 +167,69 @@ fn parse_request(env: Option<&str>) -> RendererRequest {
     }
 }
 
-/// Pick the renderer from `MECHANIX_RENDERER` (`env`) and whether an
-/// etnaviv 2D core was found. Returns the choice and the warning to log, if
-/// any.
+/// 2D core models (`chipModel`) `auto` picks etna on. Only the Comet's
+/// GC520L has been validated; any other core needs `MECHANIX_RENDERER=etna`.
+pub const VALIDATED_2D_MODELS: &[u32] = &[0x520];
+
+/// Pick the renderer from `MECHANIX_RENDERER` (`env`) and the model of the
+/// etnaviv 2D core found, if any. Returns the choice and the warning to log,
+/// if any.
 ///
-/// | env                     | 2D core | choice | warning                 |
-/// |-------------------------|---------|--------|-------------------------|
-/// | unset / empty / `auto`  | yes     | Etna   | none                    |
-/// | unset / empty / `auto`  | no      | Gles   | none                    |
-/// | `gles`                  | any     | Gles   | none                    |
-/// | `etna`                  | yes     | Etna   | none                    |
-/// | `etna`                  | no      | Gles   | [`WARN_ETNA_NO_CORE`]   |
-/// | anything else           | yes     | Etna   | [`WARN_NOT_UNDERSTOOD`] |
-/// | anything else           | no      | Gles   | [`WARN_NOT_UNDERSTOOD`] |
+/// | env                     | 2D core       | choice | warning                 |
+/// |-------------------------|---------------|--------|-------------------------|
+/// | unset / empty / `auto`  | validated     | Etna   | none                    |
+/// | unset / empty / `auto`  | not validated | Gles   | none                    |
+/// | unset / empty / `auto`  | none          | Gles   | none                    |
+/// | `gles`                  | any           | Gles   | none                    |
+/// | `etna`                  | any model     | Etna   | none                    |
+/// | `etna`                  | none          | Gles   | [`WARN_ETNA_NO_CORE`]   |
+/// | anything else           | validated     | Etna   | [`WARN_NOT_UNDERSTOOD`] |
+/// | anything else           | otherwise     | Gles   | [`WARN_NOT_UNDERSTOOD`] |
 ///
-/// So `auto` means "the 2D core when there is one": boards without one (the
-/// 4a, the winit backend) stay on GLES.
-pub fn choose_renderer(env: Option<&str>, has_2d: bool) -> (RendererChoice, Option<&'static str>) {
-    let core_or_gles = if has_2d {
+/// So `auto` means "the 2D core when it is one in [`VALIDATED_2D_MODELS`]":
+/// boards without one (the 4a, the winit backend) or with an unvalidated core
+/// stay on GLES.
+pub fn choose_renderer(
+    env: Option<&str>,
+    core_model: Option<u32>,
+) -> (RendererChoice, Option<&'static str>) {
+    let auto = if core_model.is_some_and(is_validated) {
         RendererChoice::Etna
     } else {
         RendererChoice::Gles
     };
     match parse_request(env) {
-        RendererRequest::Auto => (core_or_gles, None),
+        RendererRequest::Auto => (auto, None),
         RendererRequest::Gles => (RendererChoice::Gles, None),
-        RendererRequest::Etna if has_2d => (RendererChoice::Etna, None),
+        RendererRequest::Etna if core_model.is_some() => (RendererChoice::Etna, None),
         RendererRequest::Etna => (RendererChoice::Gles, Some(WARN_ETNA_NO_CORE)),
-        RendererRequest::Unknown => (core_or_gles, Some(WARN_NOT_UNDERSTOOD)),
+        RendererRequest::Unknown => (auto, Some(WARN_NOT_UNDERSTOOD)),
     }
 }
 
+fn is_validated(model: u32) -> bool {
+    VALIDATED_2D_MODELS.contains(&model)
+}
+
 /// The info line naming the renderer [`choose_renderer`] picks and why.
-pub fn renderer_selection_log(env: Option<&str>, has_2d: bool) -> &'static str {
-    match (parse_request(env), has_2d) {
-        (RendererRequest::Auto | RendererRequest::Unknown, true) => {
-            "renderer: etna (auto: 2D core found; MECHANIX_RENDERER=gles to override)"
+pub fn renderer_selection_log(env: Option<&str>, core_model: Option<u32>) -> String {
+    match (parse_request(env), core_model) {
+        (RendererRequest::Auto | RendererRequest::Unknown, Some(model)) if is_validated(model) => {
+            format!(
+                "renderer: etna (auto: 2D core GC{model:X} found; MECHANIX_RENDERER=gles to override)"
+            )
         }
-        (RendererRequest::Auto | RendererRequest::Unknown, false) => {
-            "renderer: gles (auto: no 2D core)"
+        (RendererRequest::Auto | RendererRequest::Unknown, Some(model)) => format!(
+            "renderer: gles (auto: 2D core GC{model:X} not validated; MECHANIX_RENDERER=etna to use it)"
+        ),
+        (RendererRequest::Auto | RendererRequest::Unknown, None) => {
+            "renderer: gles (auto: no 2D core)".to_owned()
         }
-        (RendererRequest::Gles, _) => "renderer: gles (MECHANIX_RENDERER=gles)",
-        (RendererRequest::Etna, true) => "renderer: etna (MECHANIX_RENDERER=etna)",
-        (RendererRequest::Etna, false) => "renderer: gles (MECHANIX_RENDERER=etna but no 2D core)",
+        (RendererRequest::Gles, _) => "renderer: gles (MECHANIX_RENDERER=gles)".to_owned(),
+        (RendererRequest::Etna, Some(_)) => "renderer: etna (MECHANIX_RENDERER=etna)".to_owned(),
+        (RendererRequest::Etna, None) => {
+            "renderer: gles (MECHANIX_RENDERER=etna but no 2D core)".to_owned()
+        }
     }
 }
 
@@ -777,12 +797,27 @@ mod tests {
         ));
     }
 
+    const GC520: Option<u32> = Some(0x520);
+    const GC320: Option<u32> = Some(0x320);
+    const AUTO_ENVS: [Option<&str>; 4] = [None, Some("auto"), Some(""), Some(" Auto ")];
+
     #[test]
-    fn auto_with_core_is_etna() {
-        for env in [None, Some("auto"), Some(""), Some(" Auto ")] {
+    fn auto_with_validated_core_is_etna() {
+        for env in AUTO_ENVS {
             assert_eq!(
-                choose_renderer(env, true),
+                choose_renderer(env, GC520),
                 (RendererChoice::Etna, None),
+                "{env:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_with_unvalidated_core_is_gles() {
+        for env in AUTO_ENVS {
+            assert_eq!(
+                choose_renderer(env, GC320),
+                (RendererChoice::Gles, None),
                 "{env:?}"
             );
         }
@@ -791,9 +826,9 @@ mod tests {
     #[test]
     fn auto_without_core_is_gles() {
         // The 4a and every board without an etnaviv 2D core.
-        for env in [None, Some("auto"), Some("")] {
+        for env in AUTO_ENVS {
             assert_eq!(
-                choose_renderer(env, false),
+                choose_renderer(env, None),
                 (RendererChoice::Gles, None),
                 "{env:?}"
             );
@@ -802,28 +837,35 @@ mod tests {
 
     #[test]
     fn explicit_gles_wins() {
-        assert_eq!(
-            choose_renderer(Some("gles"), true),
-            (RendererChoice::Gles, None)
-        );
-        assert_eq!(
-            choose_renderer(Some(" GLES "), false),
-            (RendererChoice::Gles, None)
-        );
+        for core in [GC520, GC320, None] {
+            assert_eq!(
+                choose_renderer(Some("gles"), core),
+                (RendererChoice::Gles, None),
+                "{core:?}"
+            );
+            assert_eq!(
+                choose_renderer(Some(" GLES "), core),
+                (RendererChoice::Gles, None),
+                "{core:?}"
+            );
+        }
     }
 
     #[test]
-    fn etna_with_core_chooses_etna() {
-        assert_eq!(
-            choose_renderer(Some(" ETNA "), true),
-            (RendererChoice::Etna, None)
-        );
+    fn etna_with_any_core_chooses_etna() {
+        for core in [GC520, GC320] {
+            assert_eq!(
+                choose_renderer(Some(" ETNA "), core),
+                (RendererChoice::Etna, None),
+                "{core:?}"
+            );
+        }
     }
 
     #[test]
     fn etna_without_core_falls_back_with_warning() {
         assert_eq!(
-            choose_renderer(Some("etna"), false),
+            choose_renderer(Some("etna"), None),
             (
                 RendererChoice::Gles,
                 Some("MECHANIX_RENDERER=etna but no 2D core found: using gles")
@@ -836,41 +878,73 @@ mod tests {
         let warning =
             Some("MECHANIX_RENDERER not understood (want auto, gles or etna): using auto");
         assert_eq!(
-            choose_renderer(Some("vulkan"), true),
+            choose_renderer(Some("vulkan"), GC520),
             (RendererChoice::Etna, warning)
         );
         assert_eq!(
-            choose_renderer(Some("vulkan"), false),
+            choose_renderer(Some("vulkan"), GC320),
+            (RendererChoice::Gles, warning)
+        );
+        assert_eq!(
+            choose_renderer(Some("vulkan"), None),
             (RendererChoice::Gles, warning)
         );
     }
 
     #[test]
+    fn validated_models_is_gc520_only() {
+        assert_eq!(VALIDATED_2D_MODELS, &[0x520]);
+    }
+
+    #[test]
     fn selection_log_names_choice_and_reason() {
+        let etna_gc520 =
+            "renderer: etna (auto: 2D core GC520 found; MECHANIX_RENDERER=gles to override)";
+        let gles_gc320 =
+            "renderer: gles (auto: 2D core GC320 not validated; MECHANIX_RENDERER=etna to use it)";
+        assert_eq!(renderer_selection_log(None, GC520), etna_gc520);
+        assert_eq!(renderer_selection_log(Some("auto"), GC320), gles_gc320);
         assert_eq!(
-            renderer_selection_log(None, true),
-            "renderer: etna (auto: 2D core found; MECHANIX_RENDERER=gles to override)"
-        );
-        assert_eq!(
-            renderer_selection_log(Some("auto"), false),
+            renderer_selection_log(Some("auto"), None),
             "renderer: gles (auto: no 2D core)"
         );
         assert_eq!(
-            renderer_selection_log(Some("gles"), true),
+            renderer_selection_log(Some("gles"), GC520),
             "renderer: gles (MECHANIX_RENDERER=gles)"
         );
+        for core in [GC520, GC320] {
+            assert_eq!(
+                renderer_selection_log(Some("etna"), core),
+                "renderer: etna (MECHANIX_RENDERER=etna)"
+            );
+        }
         assert_eq!(
-            renderer_selection_log(Some("etna"), true),
-            "renderer: etna (MECHANIX_RENDERER=etna)"
-        );
-        assert_eq!(
-            renderer_selection_log(Some("etna"), false),
+            renderer_selection_log(Some("etna"), None),
             "renderer: gles (MECHANIX_RENDERER=etna but no 2D core)"
         );
-        assert_eq!(
-            renderer_selection_log(Some("vulkan"), true),
-            "renderer: etna (auto: 2D core found; MECHANIX_RENDERER=gles to override)"
-        );
+        assert_eq!(renderer_selection_log(Some("vulkan"), GC520), etna_gc520);
+        assert_eq!(renderer_selection_log(Some("vulkan"), GC320), gles_gc320);
+    }
+
+    #[test]
+    fn selection_log_always_matches_choice() {
+        for env in [
+            None,
+            Some("auto"),
+            Some("gles"),
+            Some("etna"),
+            Some("vulkan"),
+        ] {
+            for core in [GC520, GC320, None] {
+                let (choice, _) = choose_renderer(env, core);
+                let want = match choice {
+                    RendererChoice::Etna => "renderer: etna ",
+                    RendererChoice::Gles => "renderer: gles ",
+                };
+                let log = renderer_selection_log(env, core);
+                assert!(log.starts_with(want), "{env:?} {core:?}: {log}");
+            }
+        }
     }
 
     #[test]

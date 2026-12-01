@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -25,7 +24,7 @@ use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
-use smithay::backend::renderer::etna::{EtnaRenderer, find_2d_device};
+use smithay::backend::renderer::etna::{Core2d, EtnaRenderer, find_2d_device};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -220,7 +219,7 @@ pub struct UdevData {
     /// Renderer picked at the first renderer creation (`MECHANIX_RENDERER`).
     renderer_choice: Option<RendererChoice>,
     /// The etnaviv 2D node found then, kept until the etna renderer takes it.
-    etna_device: Option<(OwnedFd, PathBuf)>,
+    etna_device: Option<Core2d>,
     /// Card `renderer` was created on; its removal clears the renderer.
     renderer_node: Option<DrmNode>,
     devices: HashMap<DrmNode, DeviceData>,
@@ -707,11 +706,12 @@ impl UdevData {
             warn!("etnaviv 2D core probe failed: {err}");
             None
         });
-        let (choice, warning) = choose_renderer(env, found.is_some());
+        let model = found.as_ref().map(|c| c.model);
+        let (choice, warning) = choose_renderer(env, model);
         if let Some(warning) = warning {
             warn!("{warning}");
         }
-        info!("{}", renderer_selection_log(env, found.is_some()));
+        info!("{}", renderer_selection_log(env, model));
         if choice == RendererChoice::Etna {
             self.etna_device = found;
         }
@@ -732,7 +732,7 @@ impl UdevData {
                 None
             }),
         };
-        let Some((fd, path)) = device else {
+        let Some(Core2d { fd, path, .. }) = device else {
             warn!("etnaviv 2D core gone: using gles");
             self.renderer_choice = Some(RendererChoice::Gles);
             return None;

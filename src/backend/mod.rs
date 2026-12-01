@@ -13,10 +13,7 @@ pub mod renderer;
 pub mod udev;
 pub mod winit;
 
-#[allow(unused_imports)] // the full set, for the renderer choice and later phases
-pub use renderer::{
-    CompError, CompFrame, CompFramebuffer, CompMapping, CompOffscreen, CompRenderer, CompTexture,
-};
+pub use renderer::{CompOffscreen, CompRenderer};
 
 /// 2x only for clearly HiDPI panels: tall enough, real physical size, >192 DPI on both axes.
 pub fn guess_default_scale(output: &Output) -> f64 {

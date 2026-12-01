@@ -54,7 +54,7 @@ use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use tracing::{error, info, warn};
 
-use crate::backend::renderer::{RendererChoice, choose_renderer, renderer_env_is_auto};
+use crate::backend::renderer::{RendererChoice, choose_renderer, renderer_selection_log};
 use crate::backend::{Backend, CompRenderer, Wakeups, output_refresh};
 use crate::drawing::{PointerElement, cached_pointer_buffer};
 use crate::handlers::image_copy_capture::{OutputFrame, capture_output};
@@ -711,9 +711,7 @@ impl UdevData {
         if let Some(warning) = warning {
             warn!("{warning}");
         }
-        if found.is_some() && renderer_env_is_auto(env) {
-            info!("2D core available; set MECHANIX_RENDERER=etna to use it");
-        }
+        info!("{}", renderer_selection_log(env, found.is_some()));
         if choice == RendererChoice::Etna {
             self.etna_device = found;
         }
@@ -741,7 +739,7 @@ impl UdevData {
         };
         match EtnaRenderer::new(fd) {
             Ok(renderer) => {
-                info!("renderer: etna (2D core on {})", path.display());
+                info!("etna renderer up on {}", path.display());
                 Some(CompRenderer::Etna(renderer))
             }
             Err(err) => {
@@ -792,7 +790,7 @@ impl State<UdevData> {
                 Some(renderer) => renderer,
                 None => match create_gles_renderer(node, &gbm) {
                     Some(renderer) => {
-                        info!("renderer: gles");
+                        info!("gles renderer up");
                         renderer
                     }
                     None => return Ok(()),

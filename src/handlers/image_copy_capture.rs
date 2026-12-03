@@ -11,7 +11,6 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::{
     AsRenderElements, Element as _, Id, Kind, RenderElement, RenderElementPresentationState,
 };
-use smithay::backend::renderer::gles::{Capability, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{
@@ -44,11 +43,11 @@ use smithay::wayland::image_copy_capture::{
 use smithay::wayland::shm::{shm_format_to_fourcc, with_buffer_contents, with_buffer_contents_mut};
 use tracing::warn;
 
-use crate::backend::{Backend, egl_render_node, output_refresh};
+use crate::backend::{Backend, CompOffscreen, CompRenderer, output_refresh};
 use crate::render::Element;
 use crate::state::State;
 
-type Fb<'a> = <GlesRenderer as RendererSuper>::Framebuffer<'a>;
+type Fb<'a> = <CompRenderer as RendererSuper>::Framebuffer<'a>;
 
 /// Errors from filling a capture buffer: GL, shm access, or a blit.
 type CaptureError = Box<dyn std::error::Error + Send + Sync>;
@@ -156,7 +155,7 @@ impl CaptureSession {
     }
 
     /// On a size change: re-advertise it, fail the frame, return `false`.
-    fn ensure_size(&mut self, size: Size<i32, BufferCoords>, renderer: &GlesRenderer) -> bool {
+    fn ensure_size(&mut self, size: Size<i32, BufferCoords>, renderer: &CompRenderer) -> bool {
         if self.size == size {
             return true;
         }
@@ -172,9 +171,9 @@ impl CaptureSession {
     }
 
     /// Track damage; fill the pending frame once there is unseen damage.
-    fn update<B: Backend + 'static, E: RenderElement<GlesRenderer>>(
+    fn update<B: Backend + 'static, E: RenderElement<CompRenderer>>(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut CompRenderer,
         loop_handle: &LoopHandle<'static, State<B>>,
         canvas: Canvas,
         paint: Paint<'_, '_, E>,
@@ -590,7 +589,7 @@ pub struct OutputFrame<'a, 'f> {
 /// Track damage for the output's sessions; fill frames that have some.
 pub fn capture_output<B: Backend + 'static>(
     sessions: &mut [CaptureSession],
-    renderer: &mut GlesRenderer,
+    renderer: &mut CompRenderer,
     loop_handle: &LoopHandle<'static, State<B>>,
     frame: OutputFrame<'_, '_>,
 ) {
@@ -614,7 +613,7 @@ pub fn capture_output<B: Backend + 'static>(
         transform: composited.map_or(Transform::Normal, |_| output.current_transform()),
         clear: clear_color.into(),
     };
-    let composited = composited.filter(|_| renderer.capabilities().contains(&Capability::Blit));
+    let composited = composited.filter(|_| renderer.can_blit());
     let cursors: Vec<Id> = elements
         .iter()
         .filter(|element| element.kind() == Kind::Cursor)
@@ -705,12 +704,12 @@ fn ready_after<B: Backend + 'static>(
 
 /// Paint `region` into a client buffer (dma-buf directly, shm via readback).
 fn copy_to_buffer(
-    renderer: &mut GlesRenderer,
+    renderer: &mut CompRenderer,
     buffer: &WlBuffer,
     canvas: Canvas,
     region: &[Rectangle<i32, Physical>],
     paint: impl FnOnce(
-        &mut GlesRenderer,
+        &mut CompRenderer,
         &mut Fb<'_>,
         &[Rectangle<i32, Physical>],
     ) -> Result<SyncPoint, CaptureError>,
@@ -725,7 +724,7 @@ fn copy_to_buffer(
             // Rare (clients use dma-bufs): paint it all, read it all back.
             let fourcc = shm_fourcc(buffer)?;
             let size = Size::from((canvas.size.w, canvas.size.h));
-            let mut texture = Offscreen::<GlesTexture>::create_buffer(renderer, fourcc, size)?;
+            let mut texture = Offscreen::<CompOffscreen>::create_buffer(renderer, fourcc, size)?;
             let mut fb = renderer.bind(&mut texture)?;
             // The readback is queued after the paint on the same context.
             let _ = paint(renderer, &mut fb, &[full_region(canvas)])?;
@@ -737,8 +736,8 @@ fn copy_to_buffer(
 }
 
 /// Clear `region` of the bound framebuffer and draw `elements` over it.
-fn draw<E: RenderElement<GlesRenderer>>(
-    renderer: &mut GlesRenderer,
+fn draw<E: RenderElement<CompRenderer>>(
+    renderer: &mut CompRenderer,
     fb: &mut Fb<'_>,
     canvas: Canvas,
     elements: &[E],
@@ -746,7 +745,7 @@ fn draw<E: RenderElement<GlesRenderer>>(
 ) -> Result<SyncPoint, CaptureError> {
     let mut frame = renderer.render(fb, canvas.size, canvas.transform)?;
     frame.clear(canvas.clear, region)?;
-    draw_render_elements::<GlesRenderer, _, _>(&mut frame, canvas.scale, elements, region)?;
+    draw_render_elements::<CompRenderer, _, _>(&mut frame, canvas.scale, elements, region)?;
     Ok(frame.finish()?)
 }
 
@@ -757,7 +756,7 @@ fn shm_fourcc(buffer: &WlBuffer) -> Result<Fourcc, CaptureError> {
 
 /// Read the whole framebuffer back into an shm buffer.
 fn write_shm(
-    renderer: &mut GlesRenderer,
+    renderer: &mut CompRenderer,
     src: &Fb<'_>,
     size: Size<i32, BufferCoords>,
     fourcc: Fourcc,
@@ -878,11 +877,11 @@ fn capture_size(logical: Size<i32, Logical>, scale: f64) -> Size<i32, BufferCoor
 }
 
 /// dma-buf constraints: accepted formats with their renderable modifiers.
-fn dmabuf_constraints(renderer: &GlesRenderer) -> Option<DmabufConstraints> {
-    let node = egl_render_node(renderer.egl_context().display())?;
+fn dmabuf_constraints(renderer: &CompRenderer) -> Option<DmabufConstraints> {
+    let node = renderer.render_node()?;
     let mut formats: Vec<(Fourcc, Vec<Modifier>)> =
         DMA_FORMATS.iter().map(|&code| (code, Vec::new())).collect();
-    for format in renderer.egl_context().dmabuf_render_formats().iter() {
+    for format in renderer.render_formats().iter() {
         if let Some((_, modifiers)) = formats.iter_mut().find(|(code, _)| *code == format.code) {
             modifiers.push(format.modifier);
         }

@@ -19,7 +19,7 @@ impl<BackendData: Backend + 'static> DmabufHandler for State<BackendData> {
         notifier: ImportNotifier,
     ) {
         // Import eagerly to validate the buffer at attach time. The resulting
-        // texture is discarded here — `GlesRenderer` weak-ref-caches dmabuf
+        // texture is discarded here — both `CompRenderer` variants cache dmabuf
         // imports, so the render pass reuses it when sampling the surface.
         match self.backend_data.renderer().import_dmabuf(&dmabuf, None) {
             Ok(_texture) => {

@@ -1,8 +1,5 @@
 use std::time::Duration;
 
-use smithay::backend::drm::DrmNode;
-use smithay::backend::egl::{EGLDevice, EGLDisplay};
-use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
@@ -12,8 +9,11 @@ use smithay::wayland::dmabuf::DmabufFeedback;
 use crate::render::Element;
 use crate::state::State;
 
+pub mod renderer;
 pub mod udev;
 pub mod winit;
+
+pub use renderer::{CompOffscreen, CompRenderer};
 
 /// 2x only for clearly HiDPI panels: tall enough, real physical size, >192 DPI on both axes.
 pub fn guess_default_scale(output: &Output) -> f64 {
@@ -45,13 +45,6 @@ pub fn snap_scale(scale: f64) -> f64 {
     (scale * 120.0).round() / 120.0
 }
 
-/// The render node EGL actually opened (kmsro: not the display GPU's node).
-pub fn egl_render_node(display: &EGLDisplay) -> Option<DrmNode> {
-    EGLDevice::device_for_display(display)
-        .ok()
-        .and_then(|device| device.try_get_render_node().ok().flatten())
-}
-
 /// Output refresh interval from the current mode, if known.
 pub fn output_refresh(output: &Output) -> Option<Duration> {
     output
@@ -61,12 +54,12 @@ pub fn output_refresh(output: &Output) -> Option<Duration> {
 }
 
 /// Abstraction over the concrete rendering/presentation backend the compositor
-/// runs on. Both backends render with the same `GlesRenderer`, so the render
-/// element type stays uniform (`WaylandSurfaceRenderElement<GlesRenderer>`);
+/// runs on. Both backends render with the same `CompRenderer`, so the render
+/// element type stays uniform (`WaylandSurfaceRenderElement<CompRenderer>`);
 /// only the presentation path differs.
 pub trait Backend {
     /// The renderer used to import client buffers and draw frames.
-    fn renderer(&mut self) -> &mut GlesRenderer;
+    fn renderer(&mut self) -> &mut CompRenderer;
 
     /// The seat name advertised for this backend.
     fn seat_name(&self) -> String;

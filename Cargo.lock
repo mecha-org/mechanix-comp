@@ -739,7 +739,7 @@ dependencies = [
 [[package]]
 name = "mxconfig"
 version = "0.1.0"
-source = "git+https://github.com/mecha-org/mxconfig?rev=e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18#e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18"
+source = "git+https://github.com/mecha-org/mxconfig?rev=f6c7ee161380ff00879f849765bb6c2acd293bf0#f6c7ee161380ff00879f849765bb6c2acd293bf0"
 dependencies = [
  "inotify",
  "mxconfig-macros",
@@ -754,7 +754,7 @@ dependencies = [
 [[package]]
 name = "mxconfig-codegen"
 version = "0.1.0"
-source = "git+https://github.com/mecha-org/mxconfig?rev=e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18#e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18"
+source = "git+https://github.com/mecha-org/mxconfig?rev=f6c7ee161380ff00879f849765bb6c2acd293bf0#f6c7ee161380ff00879f849765bb6c2acd293bf0"
 dependencies = [
  "anyhow",
  "heck",
@@ -764,7 +764,7 @@ dependencies = [
 [[package]]
 name = "mxconfig-macros"
 version = "0.1.0"
-source = "git+https://github.com/mecha-org/mxconfig?rev=e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18#e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18"
+source = "git+https://github.com/mecha-org/mxconfig?rev=f6c7ee161380ff00879f849765bb6c2acd293bf0#f6c7ee161380ff00879f849765bb6c2acd293bf0"
 dependencies = [
  "mxconfig-codegen",
  "mxconfig-schema",
@@ -773,7 +773,7 @@ dependencies = [
 [[package]]
 name = "mxconfig-schema"
 version = "0.1.0"
-source = "git+https://github.com/mecha-org/mxconfig?rev=e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18#e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18"
+source = "git+https://github.com/mecha-org/mxconfig?rev=f6c7ee161380ff00879f849765bb6c2acd293bf0#f6c7ee161380ff00879f849765bb6c2acd293bf0"
 dependencies = [
  "serde",
  "thiserror 2.0.20",

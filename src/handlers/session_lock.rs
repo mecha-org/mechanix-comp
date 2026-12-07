@@ -14,10 +14,13 @@ impl<BackendData: Backend + 'static> SessionLockHandler for State<BackendData> {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        if !matches!(self.lock_phase, LockPhase::Unlocked) {
+        if self.lock_phase.is_held() {
             // Dropping the new locker sends `finished` to the late client.
             return;
         }
+        // A lock whose client died passes to this one: the session stays
+        // locked, and the dead client's surfaces go.
+        forget_lock_surfaces(self);
         self.lock_phase = LockPhase::Locking(confirmation);
         self.reset_lock_frames();
 
@@ -36,11 +39,7 @@ impl<BackendData: Backend + 'static> SessionLockHandler for State<BackendData> {
         self.lock_phase = LockPhase::Unlocked;
         self.reset_lock_frames();
         // Lock surfaces may outlive the lock.
-        for lock_surface in &self.lock_surfaces {
-            self.idle_inhibitors.remove(lock_surface.wl_surface());
-        }
-        self.lock_surfaces.clear();
-        self.lock_surface_outputs.clear();
+        forget_lock_surfaces(self);
         self.focus_topmost();
         // The lock frame is still on the CRTC until the next redraw.
         self.schedule_render();
@@ -78,4 +77,13 @@ impl<BackendData: Backend + 'static> SessionLockHandler for State<BackendData> {
     }
 
     fn ack_configure(&mut self, _surface: WlSurface, _configure: LockSurfaceConfigure) {}
+}
+
+/// Drop the lock surfaces, and what is kept for them.
+fn forget_lock_surfaces<BackendData: Backend + 'static>(state: &mut State<BackendData>) {
+    for lock_surface in &state.lock_surfaces {
+        state.idle_inhibitors.remove(lock_surface.wl_surface());
+    }
+    state.lock_surfaces.clear();
+    state.lock_surface_outputs.clear();
 }

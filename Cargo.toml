@@ -33,7 +33,7 @@ default-features = false
 bitflags = "2.13.0"
 # Smithay's calloop, for its `signals` feature.
 calloop = { version = "0.14.5", features = ["signals"] }
-mxconfig = { git = "https://github.com/mecha-org/mxconfig", rev = "e0fcff69b5fcc8a7b6a1834714b80d1fc133cc18" }
+mxconfig = { git = "https://github.com/mecha-org/mxconfig", rev = "f6c7ee161380ff00879f849765bb6c2acd293bf0" }
 sd-notify = "0.5.0"
 thiserror = "2.0.20"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }

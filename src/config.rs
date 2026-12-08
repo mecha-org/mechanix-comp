@@ -18,12 +18,13 @@ mod comp {
     mxconfig::client!("resources/org.mechanix.comp.toml");
 }
 
-use comp::{Comp, CompChange, OutputTransform};
+use comp::CompSettings;
+use comp::comp_settings::{Change, OutputTransform};
 
 /// The settings source, and the handle once it opens.
 pub struct Config {
     source: Source,
-    comp: Option<Comp>,
+    comp: Option<CompSettings>,
 }
 
 impl Config {
@@ -33,7 +34,7 @@ impl Config {
         let source = Source::new();
         // Watching before the request reads the files once, not twice.
         watch(&source, handle);
-        source.request::<Comp>();
+        source.request::<CompSettings>();
         Self { source, comp: None }
     }
 
@@ -107,19 +108,19 @@ impl<D: Backend + 'static> State<D> {
     /// Handle what the settings source has to say.
     pub fn drain_config(&mut self) {
         for outcome in self.config.source.outcomes() {
-            if let Some(event) = outcome.event::<Comp>() {
+            if let Some(event) = outcome.event::<CompSettings>() {
                 self.on_comp(event);
             }
         }
     }
 
-    fn on_comp(&mut self, event: Event<Comp>) {
+    fn on_comp(&mut self, event: Event<CompSettings>) {
         match event {
             Event::Opened(comp) => {
                 self.config.comp = Some(comp);
                 self.reconfigure_outputs();
             }
-            Event::Changed(CompChange::OutputScale(_) | CompChange::OutputTransform(_)) => {
+            Event::Changed(Change::OutputScale(_) | Change::OutputTransform(_)) => {
                 self.reconfigure_outputs();
             }
             Event::OpenFailed(e) => error!("config: settings did not open: {e}"),

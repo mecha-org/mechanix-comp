@@ -1,6 +1,6 @@
 namespace = "org.mechanix.comp"
 version = 1
-dir = "mechanix-comp"
+dir = "mechanix/comp"
 
 [groups.output]
 label = "Display"

@@ -27,6 +27,7 @@ use smithay::output::Output;
 use smithay::reexports::calloop::{
     EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic,
 };
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
@@ -147,12 +148,23 @@ pub enum LockPhase {
     #[default]
     Unlocked,
     Locking(SessionLocker),
-    Locked,
+    /// Locked by this lock object's client.
+    Locked(ExtSessionLockV1),
 }
 
 impl LockPhase {
     pub fn is_locked(&self) -> bool {
         !matches!(self, Self::Unlocked)
+    }
+
+    /// Locked by a client still alive. One that died leaves the session
+    /// locked, for a new client to take over.
+    pub fn is_held(&self) -> bool {
+        match self {
+            Self::Unlocked => false,
+            Self::Locking(locker) => locker.ext_session_lock().is_alive(),
+            Self::Locked(lock) => lock.is_alive(),
+        }
     }
 }
 
@@ -670,11 +682,10 @@ impl<BackendData: Backend + 'static> State<BackendData> {
             .outputs()
             .filter(|output| !self.output_power.is_off(output))
             .all(|output| output_lock_frame(output) == LockFrame::Presented);
-        if done
-            && let LockPhase::Locking(locker) =
-                std::mem::replace(&mut self.lock_phase, LockPhase::Locked)
-        {
+        if done && let LockPhase::Locking(locker) = std::mem::take(&mut self.lock_phase) {
+            let lock = locker.ext_session_lock().clone();
             locker.lock();
+            self.lock_phase = LockPhase::Locked(lock);
         }
     }
 

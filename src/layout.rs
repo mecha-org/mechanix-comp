@@ -316,7 +316,8 @@ impl<BackendData: Backend + 'static> State<BackendData> {
     }
 
     /// How `output` stacks: whether its shown windows are a fullscreen family,
-    /// and whether a prompt has the keyboard focus.
+    /// and the role of the shell surface with the keyboard focus, if that
+    /// role stacks above the keyboard's.
     pub fn stack_mode(&self, output: &Output) -> StackMode {
         let fullscreen = !self.showing_home.contains(output)
             && self.active_window.as_ref().is_some_and(|focused| {
@@ -328,14 +329,14 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                         .is_some_and(|ws| ws.mode == WindowMode::Fullscreen)
             });
         let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
-        let prompt_focused = focus.is_some_and(|focus| {
+        let focused_role = focus.and_then(|focus| {
             layer_map_for_output(output)
                 .layer_for_surface(&focus, WindowSurfaceType::TOPLEVEL)
-                .is_some_and(|layer| role_slot(layer) == Some(Slot::Prompt))
+                .and_then(role_slot)
         });
         StackMode {
             fullscreen,
-            prompt_focused,
+            keyboard_over: focused_role.filter(|slot| *slot < Slot::Keyboard),
             osk_role_held: osk_role_held(&self.layer_shell_state),
         }
     }
@@ -375,8 +376,11 @@ pub enum StackEntry<'a> {
 pub struct StackMode {
     /// The shown windows are a fullscreen family: they go above Top layers.
     pub fullscreen: bool,
-    /// A prompt has the keyboard focus: the keyboard goes above prompts.
-    pub prompt_focused: bool,
+    /// The role of the shell surface with the keyboard focus, when that role
+    /// stacks above the keyboard: the keyboard goes directly above it, so
+    /// the surface can be typed into. The lock, any app and any surface
+    /// already below the keyboard leave it in its own slot.
+    pub(crate) keyboard_over: Option<Slot>,
     /// Some surface has the osk role: no other is taken for the keyboard by
     /// its `"osk"` namespace.
     pub osk_role_held: bool,
@@ -388,7 +392,6 @@ pub struct StackMode {
 /// the protocol's layer order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Slot {
-    KeyboardOverPrompt,
     Prompt,
     Edge,
     Bar,
@@ -404,6 +407,16 @@ pub(crate) enum Slot {
     Windows,
     Bottom,
     Background,
+}
+
+/// Where a surface in `slot` sorts, front to back: by its slot, except the
+/// keyboard, which goes directly in front of `keyboard_over`'s surfaces (see
+/// [`StackMode::keyboard_over`]).
+fn order_key(slot: Slot, keyboard_over: Option<Slot>) -> (Slot, u8) {
+    match (slot, keyboard_over) {
+        (Slot::Keyboard, Some(over)) => (over, 0),
+        _ => (slot, 1),
+    }
 }
 
 /// An Overlay layer surface's shell role, from `mx_shell_surface_manager_v1`.
@@ -469,11 +482,12 @@ impl<'a> StackingOrder<'a> {
         }
     }
 
-    /// Front to back, by [`Slot`]: the keyboard (above prompts while one has
-    /// focus), prompts, edges and bars, OSDs, panels, the keyboard otherwise,
-    /// views, other Overlay layers, a fullscreen family, other Top layers,
-    /// Bottom/Background popups, other windows, Bottom/Background surfaces.
-    /// Within a slot, newest first. Hidden layer surfaces are left out.
+    /// Front to back, by [`Slot`]: prompts, edges and bars, OSDs, panels, the
+    /// keyboard, views, other Overlay layers, a fullscreen family, other Top
+    /// layers, Bottom/Background popups, other windows, Bottom/Background
+    /// surfaces; the keyboard moves directly above the role with the focus
+    /// ([`order_key`]). Within a slot, newest first. Hidden layer surfaces
+    /// are left out.
     pub fn iter(&self) -> impl Iterator<Item = Stacked<'_>> {
         let popups = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
         let own = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
@@ -484,17 +498,15 @@ impl<'a> StackingOrder<'a> {
                 continue;
             };
             let loc = geo.loc + self.origin;
+            let keyboard_over = self.mode.keyboard_over;
             let mut push = |slot, kind| {
                 let entry = StackEntry::Layer(surface, kind);
-                layers.push((slot, Stacked { entry, loc }));
+                layers.push((order_key(slot, keyboard_over), Stacked { entry, loc }));
             };
             match (
                 surface.layer(),
                 stack_slot(surface, self.mode.osk_role_held),
             ) {
-                (_, Some(Slot::Keyboard)) if self.mode.prompt_focused => {
-                    push(Slot::KeyboardOverPrompt, WindowSurfaceType::ALL)
-                }
                 (_, Some(slot)) => push(slot, WindowSurfaceType::ALL),
                 (Layer::Overlay, None) => push(Slot::Overlay, WindowSurfaceType::ALL),
                 (Layer::Top, None) => push(Slot::Top, WindowSurfaceType::ALL),
@@ -508,13 +520,13 @@ impl<'a> StackingOrder<'a> {
                 }
             }
         }
-        layers.sort_by_key(|(slot, _)| *slot);
+        layers.sort_by_key(|(key, _)| *key);
         let windows_slot = if self.mode.fullscreen {
             Slot::FullscreenWindows
         } else {
             Slot::Windows
         };
-        let below = layers.split_off(layers.partition_point(|(slot, _)| *slot < windows_slot));
+        let below = layers.split_off(layers.partition_point(|((slot, _), _)| *slot < windows_slot));
         layers
             .into_iter()
             .map(|(_, stacked)| stacked)
@@ -586,5 +598,32 @@ mod tests {
         assert!(slot(ShellRole::Osd) < slot(ShellRole::Panel));
         assert!(slot(ShellRole::Panel) < slot(ShellRole::Osk));
         assert!(slot(ShellRole::Panel) < slot(ShellRole::View));
+    }
+
+    /// The keyboard over a focused role goes directly in front of it, and
+    /// stays behind every role in front of that one.
+    #[test]
+    fn the_keyboard_goes_directly_over_the_focused_role() {
+        let key = |slot| order_key(slot, Some(Slot::Panel));
+        let keyboard = key(Slot::Keyboard);
+        assert!(keyboard < key(Slot::Panel));
+        // Edges and bars still work over it: swipes from the bottom edge,
+        // in the gap under the keys, aren't lost while a panel is typed in.
+        assert!(key(Slot::Edge) < keyboard);
+        assert!(key(Slot::Bar) < keyboard);
+        assert!(key(Slot::Osd) < keyboard);
+
+        // Over a prompt, it goes over everything: a prompt takes the
+        // gestures anyway.
+        let over_prompt = order_key(Slot::Keyboard, Some(Slot::Prompt));
+        assert!(over_prompt < order_key(Slot::Prompt, Some(Slot::Prompt)));
+        assert!(over_prompt < order_key(Slot::Edge, Some(Slot::Prompt)));
+    }
+
+    #[test]
+    fn without_a_focused_role_the_keyboard_keeps_its_slot() {
+        let key = |slot| order_key(slot, None);
+        assert!(key(Slot::Panel) < key(Slot::Keyboard));
+        assert!(key(Slot::Keyboard) < key(Slot::View));
     }
 }

@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::sync::MutexGuard;
 
+use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::{
     LayerMap, LayerSurface, Space, Window, WindowSurfaceType, layer_map_for_output,
 };
@@ -19,7 +21,9 @@ use smithay::wayland::shell::wlr_layer::Layer;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use crate::backend::Backend;
-use crate::handlers::shell_surface::{ShellRole, osk_role_held, shell_role, shown_layers};
+use crate::handlers::shell_surface::{
+    ShellRole, hidden, osk_role_held, scrim, shell_role, shown_layers,
+};
 use crate::state::State;
 use crate::state::WindowMode;
 
@@ -331,7 +335,8 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
         let focused_role = focus.and_then(|focus| {
             layer_map_for_output(output)
-                .layer_for_surface(&focus, WindowSurfaceType::TOPLEVEL)
+                .layer_for_surface(&focus, WindowSurfaceType::ALL)
+                .filter(|layer| !hidden(layer))
                 .and_then(role_slot)
         });
         StackMode {
@@ -367,6 +372,8 @@ pub struct Stacked<'a> {
 pub enum StackEntry<'a> {
     /// A layer surface's popups and/or its own surface tree, as `kind` selects.
     Layer(&'a LayerSurface, WindowSurfaceType),
+    /// A solid full-output backdrop requested by a shown prompt surface.
+    Scrim(Color32F),
     /// A shown window with its popups.
     Window(&'a Window),
 }
@@ -393,6 +400,7 @@ pub struct StackMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Slot {
     Prompt,
+    Scrim,
     Edge,
     Bar,
     Osd,
@@ -482,7 +490,7 @@ impl<'a> StackingOrder<'a> {
         }
     }
 
-    /// Front to back, by [`Slot`]: prompts, edges and bars, OSDs, panels, the
+    /// Front to back, by [`Slot`]: prompts, their scrim, edges and bars, OSDs, panels, the
     /// keyboard, views, other Overlay layers, a fullscreen family, other Top
     /// layers, Bottom/Background popups, other windows, Bottom/Background
     /// surfaces; the keyboard moves directly above the role with the focus
@@ -492,13 +500,14 @@ impl<'a> StackingOrder<'a> {
         let popups = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
         let own = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
         let mut layers = Vec::new();
+        let mut active_scrim = None;
+        let keyboard_over = self.mode.keyboard_over;
         // Hidden ones: not drawn, and no input reaches them.
         for surface in shown_layers(&self.map).rev() {
             let Some(geo) = self.map.layer_geometry(surface) else {
                 continue;
             };
             let loc = geo.loc + self.origin;
-            let keyboard_over = self.mode.keyboard_over;
             let mut push = |slot, kind| {
                 let entry = StackEntry::Layer(surface, kind);
                 layers.push((order_key(slot, keyboard_over), Stacked { entry, loc }));
@@ -507,7 +516,15 @@ impl<'a> StackingOrder<'a> {
                 surface.layer(),
                 stack_slot(surface, self.mode.osk_role_held),
             ) {
-                (_, Some(slot)) => push(slot, WindowSurfaceType::ALL),
+                (_, Some(slot)) => {
+                    if slot == Slot::Prompt
+                        && active_scrim.is_none()
+                        && has_buffer(surface.wl_surface())
+                    {
+                        active_scrim = scrim(surface);
+                    }
+                    push(slot, WindowSurfaceType::ALL);
+                }
                 (Layer::Overlay, None) => push(Slot::Overlay, WindowSurfaceType::ALL),
                 (Layer::Top, None) => push(Slot::Top, WindowSurfaceType::ALL),
                 (Layer::Bottom, None) => {
@@ -519,6 +536,15 @@ impl<'a> StackingOrder<'a> {
                     push(Slot::Background, own);
                 }
             }
+        }
+        if let Some(color) = active_scrim {
+            layers.push((
+                order_key(Slot::Scrim, keyboard_over),
+                Stacked {
+                    entry: StackEntry::Scrim(color),
+                    loc: self.origin,
+                },
+            ));
         }
         layers.sort_by_key(|(key, _)| *key);
         let windows_slot = if self.mode.fullscreen {
@@ -558,6 +584,7 @@ impl Stacked<'_> {
         let local = pos - self.loc.to_f64();
         let hit = match self.entry {
             StackEntry::Layer(layer, kind) => layer_under(layer, local, kind),
+            StackEntry::Scrim(_) => None,
             StackEntry::Window(window) => window.surface_under(local, WindowSurfaceType::ALL),
         };
         hit.map(|(surface, loc)| (surface, (loc + self.loc).to_f64()))
@@ -585,6 +612,11 @@ fn layer_under(
     hits.then(|| (main.clone(), Point::default()))
 }
 
+/// Whether `surface` currently has a committed buffer (i.e. is mapped).
+fn has_buffer(surface: &WlSurface) -> bool {
+    with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +630,18 @@ mod tests {
         assert!(slot(ShellRole::Osd) < slot(ShellRole::Panel));
         assert!(slot(ShellRole::Panel) < slot(ShellRole::Osk));
         assert!(slot(ShellRole::Panel) < slot(ShellRole::View));
+    }
+
+    /// A scrim goes directly beneath prompts, over the edges and the bar it
+    /// covers; a keyboard typing into a prompt stays over it.
+    #[test]
+    fn a_scrim_stacks_directly_beneath_prompts() {
+        let slot = |role| slot_of(role).unwrap();
+        assert!(slot(ShellRole::Prompt) < Slot::Scrim);
+        assert!(Slot::Scrim < slot(ShellRole::Edge));
+        assert!(Slot::Scrim < slot(ShellRole::Bar));
+        let keyboard = order_key(Slot::Keyboard, Some(Slot::Prompt));
+        assert!(keyboard < order_key(Slot::Scrim, Some(Slot::Prompt)));
     }
 
     /// The keyboard over a focused role goes directly in front of it, and

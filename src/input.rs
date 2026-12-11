@@ -117,6 +117,11 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         let order = StackingOrder::new(&self.space, output, &visible, mode);
         let mut edge = None;
         for stacked in order.iter() {
+            if let StackEntry::Scrim(_) = stacked.entry {
+                // The scrim absorbs input so nothing beneath prompts (edge
+                // strips, status bar, apps) can be tapped or swiped.
+                return (None, None);
+            }
             if let StackEntry::Layer(layer, _) = stacked.entry
                 && role_slot(layer) == Some(Slot::Edge)
             {

@@ -1052,6 +1052,9 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         // the keyboard until the next key press, which a handheld may never
         // send.
         keyboard.set_focus(self, focus, serial);
+        // Focus moving onto or off a shell role above `Osk` changes
+        // `StackMode::keyboard_over`, reordering the keyboard without a commit.
+        self.schedule_render();
     }
 
     /// The keyboard focus target: the top-most `Exclusive` layer (Overlay/Top),

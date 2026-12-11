@@ -27,8 +27,16 @@ impl<BackendData: Backend + 'static> SessionLockHandler for State<BackendData> {
         // Clear keyboard focus from all normal clients immediately so they
         // cannot receive input while we are transitioning to the locked state.
         let serial = SERIAL_COUNTER.next_serial();
-        if let Some(keyboard) = self.seat.get_keyboard() {
+        let was_toplevel = self.seat.get_keyboard().is_some_and(|keyboard| {
+            let was = keyboard
+                .current_focus()
+                .as_ref()
+                .is_some_and(|s| self.is_toplevel_surface(s));
             keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+            was
+        });
+        if was_toplevel {
+            self.reflow_for_osk();
         }
 
         self.schedule_render();

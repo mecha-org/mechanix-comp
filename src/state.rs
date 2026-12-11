@@ -1028,6 +1028,9 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         if current.as_ref() == focus.as_ref() {
             return;
         }
+        let was_toplevel = current
+            .as_ref()
+            .is_some_and(|s| self.is_toplevel_surface(s));
         let serial = SERIAL_COUNTER.next_serial();
         // A popup's grab keeps the keyboard only while its window would have
         // it. Focus going anywhere else (a layer, another window) ends the
@@ -1052,6 +1055,38 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         // the keyboard until the next key press, which a handheld may never
         // send.
         keyboard.set_focus(self, focus, serial);
+        let is_toplevel = keyboard
+            .current_focus()
+            .as_ref()
+            .is_some_and(|s| self.is_toplevel_surface(s));
+        if was_toplevel != is_toplevel {
+            self.reflow_for_osk();
+        }
+        // Focus moving onto or off a shell role above `Osk` changes
+        // `StackMode::keyboard_over`, reordering the keyboard without a commit.
+        self.schedule_render();
+    }
+
+    /// Reflow outputs whose on-screen keyboard currently reserves a zone,
+    /// after keyboard focus moved onto or off a toplevel.
+    pub(crate) fn reflow_for_osk(&mut self) {
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in outputs {
+            if self.output_has_osk_zone(&output) {
+                self.apply_layout(&output);
+            }
+        }
+    }
+
+    /// Whether `surface` is a toplevel or a popup belonging to one.
+    pub(crate) fn is_toplevel_surface(&self, surface: &WlSurface) -> bool {
+        if self.toplevels.contains_key(surface) {
+            return true;
+        }
+        self.popups
+            .find_popup(surface)
+            .and_then(|popup| find_popup_root_surface(&popup).ok())
+            .is_some_and(|root| self.toplevels.contains_key(&root))
     }
 
     /// The keyboard focus target: the top-most `Exclusive` layer (Overlay/Top),

@@ -2,8 +2,11 @@
 //! rendering and hit-testing share.
 
 use std::collections::HashSet;
+use std::num::Saturating;
 use std::sync::MutexGuard;
 
+use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::{
     LayerMap, LayerSurface, Space, Window, WindowSurfaceType, layer_map_for_output,
 };
@@ -15,11 +18,13 @@ use smithay::utils::Point;
 use smithay::utils::{Logical, Rectangle, Size};
 use smithay::wayland::compositor::{SurfaceAttributes, with_states};
 use smithay::wayland::session_lock::LockSurface;
-use smithay::wayland::shell::wlr_layer::Layer;
+use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone, Layer, LayerSurfaceCachedState};
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use crate::backend::Backend;
-use crate::handlers::shell_surface::{ShellRole, osk_role_held, shell_role, shown_layers};
+use crate::handlers::shell_surface::{
+    ShellRole, hidden, osk_role_held, scrim, shell_role, shown_layers,
+};
 use crate::state::State;
 use crate::state::WindowMode;
 
@@ -38,7 +43,7 @@ fn centered_loc(
 }
 
 /// An output's work zone (minus exclusive zones) and whole area, global.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputAreas {
     pub zone: Rectangle<i32, Logical>,
     pub full: Rectangle<i32, Logical>,
@@ -100,12 +105,37 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         });
     }
 
-    /// `output`'s work zone and whole area, both in global coordinates.
+    /// `output`'s work zone for toplevels and whole area, both in global
+    /// coordinates. The on-screen keyboard's exclusive zone only applies to
+    /// toplevels while a toplevel has keyboard focus; layer-shell surfaces
+    /// still obey it through `LayerMap`.
     pub(crate) fn output_areas(&self, output: &Output) -> Option<OutputAreas> {
         let full = self.space.output_geometry(output)?;
-        let mut zone = layer_map_for_output(output).non_exclusive_zone();
+        let focus_is_toplevel = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .is_some_and(|s| self.is_toplevel_surface(&s));
+        let mut zone = if focus_is_toplevel {
+            layer_map_for_output(output).non_exclusive_zone()
+        } else {
+            let osk_held = osk_role_held(&self.layer_shell_state);
+            let map = layer_map_for_output(output);
+            non_exclusive_zone_without_osk(full.size, &map, osk_held)
+        };
         zone.loc += full.loc;
         Some(OutputAreas { zone, full })
+    }
+
+    /// Whether `output` currently has a shown on-screen keyboard layer
+    /// reserving an exclusive zone.
+    pub(crate) fn output_has_osk_zone(&self, output: &Output) -> bool {
+        let osk_held = osk_role_held(&self.layer_shell_state);
+        layer_map_for_output(output).layers().any(|layer| {
+            !layer.exclusive_zone_ignored()
+                && stack_slot(layer, osk_held) == Some(Slot::Keyboard)
+                && reserves_edge(&layer.cached_state())
+        })
     }
 
     /// The area `mode` places `surface` in on its window's output.
@@ -316,7 +346,8 @@ impl<BackendData: Backend + 'static> State<BackendData> {
     }
 
     /// How `output` stacks: whether its shown windows are a fullscreen family,
-    /// and whether a prompt has the keyboard focus.
+    /// and the role of the shell surface with the keyboard focus, if that
+    /// role stacks above the keyboard's.
     pub fn stack_mode(&self, output: &Output) -> StackMode {
         let fullscreen = !self.showing_home.contains(output)
             && self.active_window.as_ref().is_some_and(|focused| {
@@ -328,14 +359,15 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                         .is_some_and(|ws| ws.mode == WindowMode::Fullscreen)
             });
         let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
-        let prompt_focused = focus.is_some_and(|focus| {
+        let focused_role = focus.and_then(|focus| {
             layer_map_for_output(output)
-                .layer_for_surface(&focus, WindowSurfaceType::TOPLEVEL)
-                .is_some_and(|layer| role_slot(layer) == Some(Slot::Prompt))
+                .layer_for_surface(&focus, WindowSurfaceType::ALL)
+                .filter(|layer| !hidden(layer))
+                .and_then(role_slot)
         });
         StackMode {
             fullscreen,
-            prompt_focused,
+            keyboard_over: focused_role.filter(|slot| *slot < Slot::Keyboard),
             osk_role_held: osk_role_held(&self.layer_shell_state),
         }
     }
@@ -366,6 +398,8 @@ pub struct Stacked<'a> {
 pub enum StackEntry<'a> {
     /// A layer surface's popups and/or its own surface tree, as `kind` selects.
     Layer(&'a LayerSurface, WindowSurfaceType),
+    /// A solid full-output backdrop requested by a shown prompt surface.
+    Scrim(Color32F),
     /// A shown window with its popups.
     Window(&'a Window),
 }
@@ -375,8 +409,11 @@ pub enum StackEntry<'a> {
 pub struct StackMode {
     /// The shown windows are a fullscreen family: they go above Top layers.
     pub fullscreen: bool,
-    /// A prompt has the keyboard focus: the keyboard goes above prompts.
-    pub prompt_focused: bool,
+    /// The role of the shell surface with the keyboard focus, when that role
+    /// stacks above the keyboard: the keyboard goes directly above it, so
+    /// the surface can be typed into. The lock, any app and any surface
+    /// already below the keyboard leave it in its own slot.
+    pub(crate) keyboard_over: Option<Slot>,
     /// Some surface has the osk role: no other is taken for the keyboard by
     /// its `"osk"` namespace.
     pub osk_role_held: bool,
@@ -388,8 +425,8 @@ pub struct StackMode {
 /// the protocol's layer order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Slot {
-    KeyboardOverPrompt,
     Prompt,
+    Scrim,
     Edge,
     Bar,
     Osd,
@@ -404,6 +441,16 @@ pub(crate) enum Slot {
     Windows,
     Bottom,
     Background,
+}
+
+/// Where a surface in `slot` sorts, front to back: by its slot, except the
+/// keyboard, which goes directly in front of `keyboard_over`'s surfaces (see
+/// [`StackMode::keyboard_over`]).
+fn order_key(slot: Slot, keyboard_over: Option<Slot>) -> (Slot, u8) {
+    match (slot, keyboard_over) {
+        (Slot::Keyboard, Some(over)) => (over, 0),
+        _ => (slot, 1),
+    }
 }
 
 /// An Overlay layer surface's shell role, from `mx_shell_surface_manager_v1`.
@@ -469,15 +516,18 @@ impl<'a> StackingOrder<'a> {
         }
     }
 
-    /// Front to back, by [`Slot`]: the keyboard (above prompts while one has
-    /// focus), prompts, edges and bars, OSDs, panels, the keyboard otherwise,
-    /// views, other Overlay layers, a fullscreen family, other Top layers,
-    /// Bottom/Background popups, other windows, Bottom/Background surfaces.
-    /// Within a slot, newest first. Hidden layer surfaces are left out.
+    /// Front to back, by [`Slot`]: prompts, their scrim, edges and bars, OSDs, panels, the
+    /// keyboard, views, other Overlay layers, a fullscreen family, other Top
+    /// layers, Bottom/Background popups, other windows, Bottom/Background
+    /// surfaces; the keyboard moves directly above the role with the focus
+    /// ([`order_key`]). Within a slot, newest first. Hidden layer surfaces
+    /// are left out.
     pub fn iter(&self) -> impl Iterator<Item = Stacked<'_>> {
         let popups = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
         let own = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
         let mut layers = Vec::new();
+        let mut active_scrim = None;
+        let keyboard_over = self.mode.keyboard_over;
         // Hidden ones: not drawn, and no input reaches them.
         for surface in shown_layers(&self.map).rev() {
             let Some(geo) = self.map.layer_geometry(surface) else {
@@ -486,16 +536,21 @@ impl<'a> StackingOrder<'a> {
             let loc = geo.loc + self.origin;
             let mut push = |slot, kind| {
                 let entry = StackEntry::Layer(surface, kind);
-                layers.push((slot, Stacked { entry, loc }));
+                layers.push((order_key(slot, keyboard_over), Stacked { entry, loc }));
             };
             match (
                 surface.layer(),
                 stack_slot(surface, self.mode.osk_role_held),
             ) {
-                (_, Some(Slot::Keyboard)) if self.mode.prompt_focused => {
-                    push(Slot::KeyboardOverPrompt, WindowSurfaceType::ALL)
+                (_, Some(slot)) => {
+                    if slot == Slot::Prompt
+                        && active_scrim.is_none()
+                        && has_buffer(surface.wl_surface())
+                    {
+                        active_scrim = scrim(surface);
+                    }
+                    push(slot, WindowSurfaceType::ALL);
                 }
-                (_, Some(slot)) => push(slot, WindowSurfaceType::ALL),
                 (Layer::Overlay, None) => push(Slot::Overlay, WindowSurfaceType::ALL),
                 (Layer::Top, None) => push(Slot::Top, WindowSurfaceType::ALL),
                 (Layer::Bottom, None) => {
@@ -508,13 +563,22 @@ impl<'a> StackingOrder<'a> {
                 }
             }
         }
-        layers.sort_by_key(|(slot, _)| *slot);
+        if let Some(color) = active_scrim {
+            layers.push((
+                order_key(Slot::Scrim, keyboard_over),
+                Stacked {
+                    entry: StackEntry::Scrim(color),
+                    loc: self.origin,
+                },
+            ));
+        }
+        layers.sort_by_key(|(key, _)| *key);
         let windows_slot = if self.mode.fullscreen {
             Slot::FullscreenWindows
         } else {
             Slot::Windows
         };
-        let below = layers.split_off(layers.partition_point(|(slot, _)| *slot < windows_slot));
+        let below = layers.split_off(layers.partition_point(|((slot, _), _)| *slot < windows_slot));
         layers
             .into_iter()
             .map(|(_, stacked)| stacked)
@@ -546,6 +610,7 @@ impl Stacked<'_> {
         let local = pos - self.loc.to_f64();
         let hit = match self.entry {
             StackEntry::Layer(layer, kind) => layer_under(layer, local, kind),
+            StackEntry::Scrim(_) => None,
             StackEntry::Window(window) => window.surface_under(local, WindowSurfaceType::ALL),
         };
         hit.map(|(surface, loc)| (surface, (loc + self.loc).to_f64()))
@@ -573,6 +638,87 @@ fn layer_under(
     hits.then(|| (main.clone(), Point::default()))
 }
 
+/// Whether `surface` currently has a committed buffer (i.e. is mapped).
+fn has_buffer(surface: &WlSurface) -> bool {
+    with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
+}
+
+/// The edge a layer's exclusive zone reserves from, matching Smithay's
+/// `LayerMap::arrange`.
+fn exclusive_edge(data: &LayerSurfaceCachedState) -> Option<Anchor> {
+    data.exclusive_edge
+        .or_else(|| match data.anchor.bits().count_ones() {
+            1 => Some(data.anchor),
+            3 => Some(match data.anchor.complement() {
+                Anchor::TOP => Anchor::BOTTOM,
+                Anchor::BOTTOM => Anchor::TOP,
+                Anchor::LEFT => Anchor::RIGHT,
+                Anchor::RIGHT => Anchor::LEFT,
+                _ => unreachable!(),
+            }),
+            _ => None,
+        })
+}
+
+/// Whether `data` actually reserves an exclusive zone against an edge.
+fn reserves_edge(data: &LayerSurfaceCachedState) -> bool {
+    matches!(data.exclusive_zone, ExclusiveZone::Exclusive(_)) && exclusive_edge(data).is_some()
+}
+
+/// Subtract `data`'s exclusive zone (if any) from `zone`, matching Smithay's
+/// `LayerMap::arrange`.
+fn subtract_exclusive_zone(
+    zone: &mut Rectangle<Saturating<i32>, Logical>,
+    data: &LayerSurfaceCachedState,
+) {
+    let ExclusiveZone::Exclusive(amount) = data.exclusive_zone else {
+        return;
+    };
+    let amount = Saturating(amount as i32);
+    match exclusive_edge(data) {
+        Some(Anchor::TOP) => {
+            let sum = amount + Saturating(data.margin.top);
+            zone.loc.y += sum;
+            zone.size.h -= sum;
+        }
+        Some(Anchor::BOTTOM) => {
+            zone.size.h -= amount + Saturating(data.margin.bottom);
+        }
+        Some(Anchor::LEFT) => {
+            let sum = amount + Saturating(data.margin.left);
+            zone.loc.x += sum;
+            zone.size.w -= sum;
+        }
+        Some(Anchor::RIGHT) => {
+            zone.size.w -= amount + Saturating(data.margin.right);
+        }
+        _ => {}
+    }
+}
+
+/// `output_size` minus every non-ignored exclusive layer's zone except
+/// [`Slot::Keyboard`]'s.
+fn non_exclusive_zone_without_osk(
+    output_size: Size<i32, Logical>,
+    map: &LayerMap,
+    osk_held: bool,
+) -> Rectangle<i32, Logical> {
+    let mut zone: Rectangle<Saturating<i32>, Logical> = Rectangle::new(
+        Point::new(Saturating(0), Saturating(0)),
+        Size::new(Saturating(output_size.w), Saturating(output_size.h)),
+    );
+    for layer in map.layers() {
+        if layer.exclusive_zone_ignored() || stack_slot(layer, osk_held) == Some(Slot::Keyboard) {
+            continue;
+        }
+        subtract_exclusive_zone(&mut zone, &layer.cached_state());
+    }
+    Rectangle::new(
+        Point::new(zone.loc.x.0, zone.loc.y.0),
+        Size::new(zone.size.w.0.max(0), zone.size.h.0.max(0)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +732,83 @@ mod tests {
         assert!(slot(ShellRole::Osd) < slot(ShellRole::Panel));
         assert!(slot(ShellRole::Panel) < slot(ShellRole::Osk));
         assert!(slot(ShellRole::Panel) < slot(ShellRole::View));
+    }
+
+    /// A scrim goes directly beneath prompts, over the edges and the bar it
+    /// covers; a keyboard typing into a prompt stays over it.
+    #[test]
+    fn a_scrim_stacks_directly_beneath_prompts() {
+        let slot = |role| slot_of(role).unwrap();
+        assert!(slot(ShellRole::Prompt) < Slot::Scrim);
+        assert!(Slot::Scrim < slot(ShellRole::Edge));
+        assert!(Slot::Scrim < slot(ShellRole::Bar));
+        let keyboard = order_key(Slot::Keyboard, Some(Slot::Prompt));
+        assert!(keyboard < order_key(Slot::Scrim, Some(Slot::Prompt)));
+    }
+
+    /// The keyboard over a focused role goes directly in front of it, and
+    /// stays behind every role in front of that one.
+    #[test]
+    fn the_keyboard_goes_directly_over_the_focused_role() {
+        let key = |slot| order_key(slot, Some(Slot::Panel));
+        let keyboard = key(Slot::Keyboard);
+        assert!(keyboard < key(Slot::Panel));
+        // Edges and bars still work over it: swipes from the bottom edge,
+        // in the gap under the keys, aren't lost while a panel is typed in.
+        assert!(key(Slot::Edge) < keyboard);
+        assert!(key(Slot::Bar) < keyboard);
+        assert!(key(Slot::Osd) < keyboard);
+
+        // Over a prompt, it goes over everything: a prompt takes the
+        // gestures anyway.
+        let over_prompt = order_key(Slot::Keyboard, Some(Slot::Prompt));
+        assert!(over_prompt < order_key(Slot::Prompt, Some(Slot::Prompt)));
+        assert!(over_prompt < order_key(Slot::Edge, Some(Slot::Prompt)));
+    }
+
+    #[test]
+    fn without_a_focused_role_the_keyboard_keeps_its_slot() {
+        let key = |slot| order_key(slot, None);
+        assert!(key(Slot::Panel) < key(Slot::Keyboard));
+        assert!(key(Slot::Keyboard) < key(Slot::View));
+    }
+
+    /// Exclusive-zone subtraction preserves top/bottom/side bars and margins,
+    /// and clamps collapsed dimensions at zero.
+    #[test]
+    fn subtract_exclusive_zone_matches_layer_map_edges() {
+        use smithay::wayland::shell::wlr_layer::Margins;
+
+        let mut zone: Rectangle<Saturating<i32>, Logical> = Rectangle::new(
+            Point::new(Saturating(0), Saturating(0)),
+            Size::new(Saturating(540), Saturating(620)),
+        );
+        let top_bar = LayerSurfaceCachedState {
+            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            exclusive_zone: ExclusiveZone::Exclusive(36),
+            ..Default::default()
+        };
+        let bottom_bar = LayerSurfaceCachedState {
+            anchor: Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            exclusive_zone: ExclusiveZone::Exclusive(32),
+            margin: Margins {
+                bottom: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let all_sides = LayerSurfaceCachedState {
+            anchor: Anchor::all(),
+            exclusive_zone: ExclusiveZone::Exclusive(200),
+            ..Default::default()
+        };
+        subtract_exclusive_zone(&mut zone, &top_bar);
+        subtract_exclusive_zone(&mut zone, &bottom_bar);
+        subtract_exclusive_zone(&mut zone, &all_sides);
+        assert_eq!(zone.loc.y.0, 36);
+        assert_eq!(zone.size.h.0, 620 - 36 - 36);
+        assert_eq!(zone.size.w.0, 540);
+        assert!(reserves_edge(&top_bar));
+        assert!(!reserves_edge(&all_sides));
     }
 }

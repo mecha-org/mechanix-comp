@@ -2,6 +2,7 @@
 //! rendering and hit-testing share.
 
 use std::collections::HashSet;
+use std::num::Saturating;
 use std::sync::MutexGuard;
 
 use smithay::backend::renderer::Color32F;
@@ -17,7 +18,7 @@ use smithay::utils::Point;
 use smithay::utils::{Logical, Rectangle, Size};
 use smithay::wayland::compositor::{SurfaceAttributes, with_states};
 use smithay::wayland::session_lock::LockSurface;
-use smithay::wayland::shell::wlr_layer::Layer;
+use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone, Layer, LayerSurfaceCachedState};
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use crate::backend::Backend;
@@ -42,7 +43,7 @@ fn centered_loc(
 }
 
 /// An output's work zone (minus exclusive zones) and whole area, global.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputAreas {
     pub zone: Rectangle<i32, Logical>,
     pub full: Rectangle<i32, Logical>,
@@ -104,12 +105,37 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         });
     }
 
-    /// `output`'s work zone and whole area, both in global coordinates.
+    /// `output`'s work zone for toplevels and whole area, both in global
+    /// coordinates. The on-screen keyboard's exclusive zone only applies to
+    /// toplevels while a toplevel has keyboard focus; layer-shell surfaces
+    /// still obey it through `LayerMap`.
     pub(crate) fn output_areas(&self, output: &Output) -> Option<OutputAreas> {
         let full = self.space.output_geometry(output)?;
-        let mut zone = layer_map_for_output(output).non_exclusive_zone();
+        let focus_is_toplevel = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .is_some_and(|s| self.is_toplevel_surface(&s));
+        let mut zone = if focus_is_toplevel {
+            layer_map_for_output(output).non_exclusive_zone()
+        } else {
+            let osk_held = osk_role_held(&self.layer_shell_state);
+            let map = layer_map_for_output(output);
+            non_exclusive_zone_without_osk(full.size, &map, osk_held)
+        };
         zone.loc += full.loc;
         Some(OutputAreas { zone, full })
+    }
+
+    /// Whether `output` currently has a shown on-screen keyboard layer
+    /// reserving an exclusive zone.
+    pub(crate) fn output_has_osk_zone(&self, output: &Output) -> bool {
+        let osk_held = osk_role_held(&self.layer_shell_state);
+        layer_map_for_output(output).layers().any(|layer| {
+            !layer.exclusive_zone_ignored()
+                && stack_slot(layer, osk_held) == Some(Slot::Keyboard)
+                && reserves_edge(&layer.cached_state())
+        })
     }
 
     /// The area `mode` places `surface` in on its window's output.
@@ -617,6 +643,82 @@ fn has_buffer(surface: &WlSurface) -> bool {
     with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
 }
 
+/// The edge a layer's exclusive zone reserves from, matching Smithay's
+/// `LayerMap::arrange`.
+fn exclusive_edge(data: &LayerSurfaceCachedState) -> Option<Anchor> {
+    data.exclusive_edge
+        .or_else(|| match data.anchor.bits().count_ones() {
+            1 => Some(data.anchor),
+            3 => Some(match data.anchor.complement() {
+                Anchor::TOP => Anchor::BOTTOM,
+                Anchor::BOTTOM => Anchor::TOP,
+                Anchor::LEFT => Anchor::RIGHT,
+                Anchor::RIGHT => Anchor::LEFT,
+                _ => unreachable!(),
+            }),
+            _ => None,
+        })
+}
+
+/// Whether `data` actually reserves an exclusive zone against an edge.
+fn reserves_edge(data: &LayerSurfaceCachedState) -> bool {
+    matches!(data.exclusive_zone, ExclusiveZone::Exclusive(_)) && exclusive_edge(data).is_some()
+}
+
+/// Subtract `data`'s exclusive zone (if any) from `zone`, matching Smithay's
+/// `LayerMap::arrange`.
+fn subtract_exclusive_zone(
+    zone: &mut Rectangle<Saturating<i32>, Logical>,
+    data: &LayerSurfaceCachedState,
+) {
+    let ExclusiveZone::Exclusive(amount) = data.exclusive_zone else {
+        return;
+    };
+    let amount = Saturating(amount as i32);
+    match exclusive_edge(data) {
+        Some(Anchor::TOP) => {
+            let sum = amount + Saturating(data.margin.top);
+            zone.loc.y += sum;
+            zone.size.h -= sum;
+        }
+        Some(Anchor::BOTTOM) => {
+            zone.size.h -= amount + Saturating(data.margin.bottom);
+        }
+        Some(Anchor::LEFT) => {
+            let sum = amount + Saturating(data.margin.left);
+            zone.loc.x += sum;
+            zone.size.w -= sum;
+        }
+        Some(Anchor::RIGHT) => {
+            zone.size.w -= amount + Saturating(data.margin.right);
+        }
+        _ => {}
+    }
+}
+
+/// `output_size` minus every non-ignored exclusive layer's zone except
+/// [`Slot::Keyboard`]'s.
+fn non_exclusive_zone_without_osk(
+    output_size: Size<i32, Logical>,
+    map: &LayerMap,
+    osk_held: bool,
+) -> Rectangle<i32, Logical> {
+    let mut zone: Rectangle<Saturating<i32>, Logical> = Rectangle::new(
+        Point::new(Saturating(0), Saturating(0)),
+        Size::new(Saturating(output_size.w), Saturating(output_size.h)),
+    );
+    for layer in map.layers() {
+        if layer.exclusive_zone_ignored() || stack_slot(layer, osk_held) == Some(Slot::Keyboard) {
+            continue;
+        }
+        subtract_exclusive_zone(&mut zone, &layer.cached_state());
+    }
+    Rectangle::new(
+        Point::new(zone.loc.x.0, zone.loc.y.0),
+        Size::new(zone.size.w.0.max(0), zone.size.h.0.max(0)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,5 +771,44 @@ mod tests {
         let key = |slot| order_key(slot, None);
         assert!(key(Slot::Panel) < key(Slot::Keyboard));
         assert!(key(Slot::Keyboard) < key(Slot::View));
+    }
+
+    /// Exclusive-zone subtraction preserves top/bottom/side bars and margins,
+    /// and clamps collapsed dimensions at zero.
+    #[test]
+    fn subtract_exclusive_zone_matches_layer_map_edges() {
+        use smithay::wayland::shell::wlr_layer::Margins;
+
+        let mut zone: Rectangle<Saturating<i32>, Logical> = Rectangle::new(
+            Point::new(Saturating(0), Saturating(0)),
+            Size::new(Saturating(540), Saturating(620)),
+        );
+        let top_bar = LayerSurfaceCachedState {
+            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            exclusive_zone: ExclusiveZone::Exclusive(36),
+            ..Default::default()
+        };
+        let bottom_bar = LayerSurfaceCachedState {
+            anchor: Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            exclusive_zone: ExclusiveZone::Exclusive(32),
+            margin: Margins {
+                bottom: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let all_sides = LayerSurfaceCachedState {
+            anchor: Anchor::all(),
+            exclusive_zone: ExclusiveZone::Exclusive(200),
+            ..Default::default()
+        };
+        subtract_exclusive_zone(&mut zone, &top_bar);
+        subtract_exclusive_zone(&mut zone, &bottom_bar);
+        subtract_exclusive_zone(&mut zone, &all_sides);
+        assert_eq!(zone.loc.y.0, 36);
+        assert_eq!(zone.size.h.0, 620 - 36 - 36);
+        assert_eq!(zone.size.w.0, 540);
+        assert!(reserves_edge(&top_bar));
+        assert!(!reserves_edge(&all_sides));
     }
 }

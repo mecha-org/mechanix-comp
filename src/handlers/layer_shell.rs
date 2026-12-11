@@ -60,7 +60,7 @@ impl<BackendData: Backend + 'static> WlrLayerShellHandler for State<BackendData>
             return;
         };
 
-        let zone_before = layer_map_for_output(&output).non_exclusive_zone();
+        let areas_before = self.output_areas(&output);
         {
             let mut map = layer_map_for_output(&output);
             let layer = map
@@ -74,7 +74,7 @@ impl<BackendData: Backend + 'static> WlrLayerShellHandler for State<BackendData>
         if self.layer_shell_on_demand_focus.as_ref() == Some(surface.wl_surface()) {
             self.layer_shell_on_demand_focus = None;
         }
-        if zone_before != layer_map_for_output(&output).non_exclusive_zone() {
+        if areas_before != self.output_areas(&output) {
             self.apply_layout(&output);
         }
         self.schedule_render();
@@ -119,7 +119,7 @@ pub fn handle_commit<BackendData: Backend + 'static>(
     if !initial_configure_sent {
         state.send_scale_transform_to(surface, &output);
     }
-    let zone_before = layer_map_for_output(&output).non_exclusive_zone();
+    let areas_before = state.output_areas(&output);
     let (needs_configure, on_demand, became_hidden) = {
         let mut map = layer_map_for_output(&output);
         // A hidden surface reserves no space; the commit that hides or shows
@@ -143,7 +143,7 @@ pub fn handle_commit<BackendData: Backend + 'static>(
         (!initial_configure_sent, on_demand, became_hidden)
     };
 
-    if zone_before != layer_map_for_output(&output).non_exclusive_zone() {
+    if areas_before != state.output_areas(&output) {
         state.apply_layout(&output);
     }
     if became_hidden {

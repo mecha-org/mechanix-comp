@@ -115,6 +115,9 @@ pub struct WindowState {
     pub layout_size: Size<i32, Logical>,
     /// The activation token the toplevel last asked to be activated with.
     pub activated_with: Option<ActivatedWith>,
+    /// The client made its initial commit, since the role was created or
+    /// the surface last unmapped (when xdg-shell has it commit again).
+    pub initial_commit: bool,
 }
 
 /// An `xdg_activation_v1` token a toplevel asked to be activated with.

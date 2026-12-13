@@ -187,11 +187,11 @@ impl<BackendData: Backend + 'static> State<BackendData> {
             .or_else(|| self.space.outputs().next().cloned())
     }
 
-    /// Lay out the output `surface`'s window is on.
-    pub(crate) fn relayout(&mut self, surface: &WlSurface) {
-        if let Some(output) = self.output_of(surface) {
-            self.apply_layout(&output);
-        }
+    /// Lay out the output `surface`'s window is on. Whether that sent
+    /// `surface` a configure.
+    pub(crate) fn relayout(&mut self, surface: &WlSurface) -> bool {
+        self.output_of(surface)
+            .is_some_and(|output| self.apply_layout(&output).contains(surface))
     }
 
     /// Give `output` `mode`, if any, and its scale and transform, then refit
@@ -224,8 +224,11 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         }
     }
 
-    /// Raise the active family, then size, position and configure `output`'s windows.
-    pub fn apply_layout(&mut self, output: &Output) {
+    /// Raise the active family, then size, position and configure `output`'s
+    /// windows. The windows it sent a configure: those whose placement
+    /// changed.
+    pub fn apply_layout(&mut self, output: &Output) -> Vec<WlSurface> {
+        let mut configured = Vec::new();
         for surface in self.active_family() {
             if let Some(window) = self.window_for(&surface) {
                 self.space.raise_element(&window, false);
@@ -244,7 +247,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
             .collect();
         let Some(areas) = self.output_areas(output) else {
             self.schedule_render();
-            return;
+            return configured;
         };
         for window in &windows {
             let Some(toplevel) = window.toplevel() else {
@@ -265,12 +268,13 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                 ws.layout_size = window.geometry().size;
             }
             self.set_toplevel_placement(toplevel, area, mode);
-            if toplevel.is_initial_configure_sent() {
-                toplevel.send_pending_configure();
+            if toplevel.is_initial_configure_sent() && toplevel.send_pending_configure().is_some() {
+                configured.push(surface.clone());
             }
             self.space.relocate_element(window, loc);
         }
         self.schedule_render();
+        configured
     }
 }
 

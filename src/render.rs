@@ -1,11 +1,14 @@
+use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::AsRenderElements;
-use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+use smithay::backend::renderer::element::{Id, Kind};
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::utils::{
     CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
 };
+use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{ImportAll, ImportMem};
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
 use smithay::output::Output;
@@ -15,6 +18,7 @@ use smithay::wayland::session_lock::LockSurface;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Mutex;
 
 use crate::backend::CompRenderer;
 use crate::drawing::PointerRenderElement;
@@ -32,6 +36,53 @@ smithay::backend::renderer::element::render_elements! {
     Surface = WaylandSurfaceRenderElement<R>,
     Pointer = PointerRenderElement<R>,
     Thumbnail = ThumbnailElement<R>,
+    Scrim = SolidColorRenderElement,
+}
+
+/// Stable identity and commit counter for an output's prompt scrim so
+/// `OutputDamageTracker` skips undamaged frames while the scrim stays steady.
+struct ScrimState {
+    id: Id,
+    size: Size<i32, Physical>,
+    color: Color32F,
+    commit: CommitCounter,
+}
+
+impl Default for ScrimState {
+    fn default() -> Self {
+        Self {
+            id: Id::new(),
+            size: Size::default(),
+            color: Color32F::TRANSPARENT,
+            commit: CommitCounter::default(),
+        }
+    }
+}
+
+fn scrim_element(output: &Output, color: Color32F) -> Option<SolidColorRenderElement> {
+    let mode = output.current_mode()?;
+    let size = output.current_transform().transform_size(mode.size);
+    output
+        .user_data()
+        .insert_if_missing_threadsafe(|| Mutex::new(ScrimState::default()));
+    let mut state = output
+        .user_data()
+        .get::<Mutex<ScrimState>>()
+        .unwrap()
+        .lock()
+        .unwrap();
+    if state.size != size || state.color != color {
+        state.size = size;
+        state.color = color;
+        state.commit.increment();
+    }
+    Some(SolidColorRenderElement::new(
+        state.id.clone(),
+        Rectangle::from_size(size),
+        state.commit,
+        color,
+        Kind::Unspecified,
+    ))
 }
 
 /// A toplevel's surface tree drawn into a layer surface by `mx_thumbnail_view_v1`:
@@ -117,6 +168,11 @@ pub fn output_elements(
                             }
                         }
                         elements.extend(surface_tree(renderer, layer.wl_surface(), loc, scale));
+                    }
+                }
+                StackEntry::Scrim(color) => {
+                    if let Some(el) = scrim_element(output, color) {
+                        elements.push(OutputElements::Scrim(el));
                     }
                 }
                 StackEntry::Window(window) => elements.extend(window.render_elements::<Element>(

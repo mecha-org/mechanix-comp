@@ -2,9 +2,9 @@
 //! (`protocols/mx-shell-surface-v1.xml`).
 //!
 //! Lets privileged shell clients give a `zwlr_layer_surface_v1` shell state:
-//! a [`ShellRole`], chosen before its initial configure, and whether it is
-//! hidden. Both are double-buffered on the surface ([`ShellState`]) and
-//! apply on its commit. [`crate::layout`] reads [`shell_role`] to place the
+//! a [`ShellRole`], chosen before its initial configure, whether it is
+//! hidden, and an optional backdrop scrim colour. All three are
+//! double-buffered on the surface ([`ShellState`]) and apply on its commit. [`crate::layout`] reads [`shell_role`] to place the
 //! layer surface in the corresponding stacking [`Slot`](crate::layout::Slot),
 //! [`crate::input`] uses it to recognize edge gesture surfaces, and every
 //! place that shows a layer surface, routes input or focus to it or reserves
@@ -13,6 +13,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::{
+    backend::renderer::Color32F,
     desktop::{LayerMap, LayerSurface, WindowSurfaceType, layer_map_for_output},
     reexports::{
         wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -49,6 +50,8 @@ pub struct ShellState {
     /// `None` for no role, `none` included.
     pub role: Option<ShellRole>,
     pub hidden: bool,
+    /// Solid backdrop colour (premultiplied) drawn beneath a prompt surface.
+    pub scrim: Option<Color32F>,
 }
 
 impl Cacheable for ShellState {
@@ -81,6 +84,22 @@ pub fn shell_role(layer: &LayerSurface) -> Option<ShellRole> {
 /// reserved zone.
 pub fn hidden(layer: &LayerSurface) -> bool {
     state_of(layer.wl_surface()).hidden
+}
+
+/// The solid scrim colour `layer` currently asks to show beneath it, if any.
+pub fn scrim(layer: &LayerSurface) -> Option<Color32F> {
+    state_of(layer.wl_surface()).scrim
+}
+
+/// Straight-alpha `0..=u32::MAX` channels to a premultiplied [`Color32F`],
+/// or `None` when alpha is zero (scrim disabled).
+fn scrim_color(r: u32, g: u32, b: u32, a: u32) -> Option<Color32F> {
+    if a == 0 {
+        return None;
+    }
+    let f = |c: u32| (f64::from(c) / f64::from(u32::MAX)) as f32;
+    let alpha = f(a);
+    Some(Color32F::new(f(r) * alpha, f(g) * alpha, f(b) * alpha, alpha))
 }
 
 /// The layer surfaces of `map` that are shown. Whatever draws a layer
@@ -255,6 +274,7 @@ fn construct<BackendData: Backend>(
         *states.cached_state.get::<ShellState>().pending() = ShellState {
             role,
             hidden: false,
+            scrim: None,
         };
         Ok(())
     })?;
@@ -283,6 +303,12 @@ impl<BackendData: Backend + 'static> Dispatch2<MxShellSurfaceV1, State<BackendDa
             mx_shell_surface_v1::Request::SetHidden { hidden } => {
                 with_states(surface, |states| {
                     states.cached_state.get::<ShellState>().pending().hidden = hidden != 0;
+                });
+            }
+            mx_shell_surface_v1::Request::SetScrim { r, g, b, a } => {
+                let scrim = scrim_color(r, g, b, a);
+                with_states(surface, |states| {
+                    states.cached_state.get::<ShellState>().pending().scrim = scrim;
                 });
             }
             mx_shell_surface_v1::Request::SetShowingHome { showing } => {
@@ -334,5 +360,17 @@ mod tests {
         let state = ShellState::default();
         assert_eq!(state.role, None);
         assert!(!state.hidden);
+        assert_eq!(state.scrim, None);
+    }
+
+    #[test]
+    fn scrim_color_premultiplies_and_zero_alpha_disables() {
+        assert_eq!(scrim_color(u32::MAX, 0, 0, 0), None);
+        let half = u32::MAX / 2;
+        let c = scrim_color(u32::MAX, half, 0, half).unwrap();
+        assert!((c.r() - 0.5).abs() < 1e-4);
+        assert!((c.g() - 0.25).abs() < 1e-4);
+        assert_eq!(c.b(), 0.0);
+        assert!((c.a() - 0.5).abs() < 1e-4);
     }
 }

@@ -40,6 +40,7 @@ impl<BackendData: Backend + 'static> XdgShellHandler for State<BackendData> {
                 modal: false,
                 layout_size: Size::default(),
                 activated_with: None,
+                initial_commit: false,
             },
         );
     }
@@ -146,6 +147,7 @@ impl<BackendData: Backend + 'static> XdgShellHandler for State<BackendData> {
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         // Dialogs are never maximized.
         if is_dialog(&surface) {
+            answer(&surface, false);
             return;
         }
         // A fullscreen window keeps its mode.
@@ -153,15 +155,17 @@ impl<BackendData: Backend + 'static> XdgShellHandler for State<BackendData> {
             self.toplevels.get(surface.wl_surface()).map(|ws| ws.mode),
             Some(WindowMode::Fullscreen)
         ) {
+            answer(&surface, false);
             return;
         }
-        self.relayout(surface.wl_surface());
-        surface.send_configure();
+        let sent = self.relayout(surface.wl_surface());
+        answer(&surface, sent);
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         // Dialogs are never maximized, so ignore restore requests.
         if is_dialog(&surface) {
+            answer(&surface, false);
             return;
         }
         // Not maximized (e.g. the spurious restore GTK sends on a floating
@@ -170,10 +174,11 @@ impl<BackendData: Backend + 'static> XdgShellHandler for State<BackendData> {
             self.toplevels.get(surface.wl_surface()).map(|ws| ws.mode),
             Some(WindowMode::Maximized)
         ) {
+            answer(&surface, false);
             return;
         }
-        self.relayout(surface.wl_surface());
-        surface.send_configure();
+        let sent = self.relayout(surface.wl_surface());
+        answer(&surface, sent);
     }
 
     fn fullscreen_request(
@@ -183,18 +188,19 @@ impl<BackendData: Backend + 'static> XdgShellHandler for State<BackendData> {
     ) {
         // Dialogs are never fullscreen.
         if is_dialog(&surface) {
+            answer(&surface, false);
             return;
         }
         if matches!(
             self.toplevels.get(surface.wl_surface()).map(|ws| ws.mode),
             Some(WindowMode::Fullscreen)
         ) {
+            answer(&surface, false);
             return;
         }
-        if let Some(window) = self.apply_mode_request(surface.wl_surface(), WindowMode::Fullscreen)
-        {
-            self.focus_window(&window);
-        }
+        let (window, sent) = self.apply_mode_request(surface.wl_surface(), WindowMode::Fullscreen);
+        answer(&surface, sent);
+        self.focus_window(&window);
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
@@ -204,9 +210,21 @@ impl<BackendData: Backend + 'static> XdgShellHandler for State<BackendData> {
             self.toplevels.get(surface.wl_surface()).map(|ws| ws.mode),
             Some(WindowMode::Fullscreen)
         ) {
+            answer(&surface, false);
             return;
         }
-        self.apply_mode_request(surface.wl_surface(), WindowMode::Maximized);
+        let (_, sent) = self.apply_mode_request(surface.wl_surface(), WindowMode::Maximized);
+        answer(&surface, sent);
+    }
+}
+
+/// Answer a window-state request with exactly one configure: xdg-shell owes
+/// every one a reply, changed or not, so one goes unless placing the window
+/// (`sent`) already sent it one. Not before the initial commit, whose reply
+/// carries the scale.
+fn answer(toplevel: &ToplevelSurface, sent: bool) {
+    if !sent && toplevel.is_initial_configure_sent() {
+        toplevel.send_configure();
     }
 }
 
@@ -336,8 +354,11 @@ impl<BackendData: Backend + 'static> State<BackendData> {
     }
 
     fn unmap_toplevel(&mut self, surface: &WlSurface, window: &Window) {
-        // A remap is a fresh mapping: reset the mode so it is re-evaluated.
-        self.toplevels.get_mut(surface).unwrap().mode = WindowMode::Floating;
+        // A remap is a fresh mapping: reset the mode so it is re-evaluated,
+        // and wait for the initial commit again.
+        let ws = self.toplevels.get_mut(surface).unwrap();
+        ws.mode = WindowMode::Floating;
+        ws.initial_commit = false;
         self.space.unmap_elem(window);
         self.stop_captures_for_toplevel(surface);
         self.focus_topmost();
@@ -357,37 +378,43 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         }
     }
 
-    /// Apply a mode change: reposition a mapped window, or reply to an unmapped one.
-    fn apply_mode_request(&mut self, surface: &WlSurface, mode: WindowMode) -> Option<Window> {
-        self.toplevels.get_mut(surface).unwrap().mode = mode;
-        let window = self.toplevels.get(surface).map(|ws| ws.window.clone())?;
-        self.reply_placement(surface, &window);
-        Some(window)
+    /// Apply a mode change: reposition a mapped window, or reply to an
+    /// unmapped one. The window, and whether it was sent a configure.
+    fn apply_mode_request(&mut self, surface: &WlSurface, mode: WindowMode) -> (Window, bool) {
+        let ws = self.toplevels.get_mut(surface).unwrap();
+        ws.mode = mode;
+        let window = ws.window.clone();
+        let sent = self.reply_placement(surface, &window);
+        (window, sent)
     }
 
     /// Reposition a mapped window, or reply to one that can't be laid out yet.
-    fn reply_placement(&mut self, surface: &WlSurface, window: &Window) {
+    /// Whether that sent it a configure.
+    fn reply_placement(&mut self, surface: &WlSurface, window: &Window) -> bool {
         if self.is_mapped(surface) {
-            self.relayout(surface);
+            self.relayout(surface)
         } else if window
             .toplevel()
             .is_some_and(|toplevel| toplevel.is_initial_configure_sent())
         {
-            self.configure_toplevel(surface, window);
+            self.configure_toplevel(surface, window)
+        } else {
+            false
         }
     }
 
-    /// Send a configure carrying the toplevel's current placement.
-    fn configure_toplevel(&mut self, surface: &WlSurface, window: &Window) {
+    /// Send a configure carrying the toplevel's current placement, if it
+    /// changed. Whether one went.
+    fn configure_toplevel(&mut self, surface: &WlSurface, window: &Window) -> bool {
         let Some(toplevel) = window.toplevel() else {
-            return;
+            return false;
         };
         let mode = self.placement_mode(surface, toplevel);
         self.toplevels.get_mut(surface).unwrap().mode = mode;
         if let Some(area) = self.placement_area_of(surface, mode) {
             self.set_toplevel_placement(toplevel, area, mode);
         }
-        toplevel.send_pending_configure();
+        toplevel.send_pending_configure().is_some()
     }
 
     fn unconstrain_popup(&self, popup: &PopupSurface) {
@@ -460,12 +487,14 @@ pub fn handle_commit<BackendData: Backend + 'static>(
     {
         let window = state.toplevels[surface].window.clone();
         let mapped = state.is_mapped(surface);
-        // The scale and transform before the first configure, so the first
-        // buffer comes at the right size; later changes follow the output.
-        let configured = window
-            .toplevel()
-            .is_some_and(|toplevel| toplevel.is_initial_configure_sent());
-        if !configured && let Some(output) = state.output_of(surface) {
+        // The reply to the initial commit starts with the surface's scale and
+        // transform, so the first buffer comes at the right size; later
+        // changes follow the output.
+        let initial = !std::mem::replace(
+            &mut state.toplevels.get_mut(surface).unwrap().initial_commit,
+            true,
+        );
+        if initial && let Some(output) = state.output_of(surface) {
             state.send_scale_transform_to(surface, &output);
         }
         let buffered = with_renderer_surface_state(surface, |states| states.buffer().is_some())
@@ -474,7 +503,9 @@ pub fn handle_commit<BackendData: Backend + 'static>(
         match (buffered, mapped) {
             (true, false) => state.map_toplevel(surface, &window),
             (false, true) => state.unmap_toplevel(surface, &window),
-            (false, false) => state.configure_toplevel(surface, &window),
+            (false, false) => {
+                state.configure_toplevel(surface, &window);
+            }
             (true, true) => {
                 // Keep floating windows centred.
                 let ws = &state.toplevels[surface];

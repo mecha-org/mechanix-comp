@@ -476,6 +476,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     crate::shutdown::stop_on_signals(&event_loop);
     let display: Display<State<UdevData>> = Display::new()?;
 
+    // libseat's logind backend sets the session's type to this as it takes
+    // control, so logind knows the session as a Wayland one however it was
+    // started (greetd starts its greeter as `tty`). Its clients inherit it.
+    // SAFETY: nothing else runs yet: no thread has been spawned to read the
+    // environment concurrently.
+    unsafe { std::env::set_var("XDG_SESSION_TYPE", "wayland") };
     let (session, notifier) = LibSeatSession::new()?;
     let udev_backend = UdevBackend::new(session.seat())?;
 

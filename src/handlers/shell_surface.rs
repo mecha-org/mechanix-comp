@@ -99,7 +99,12 @@ fn scrim_color(r: u32, g: u32, b: u32, a: u32) -> Option<Color32F> {
     }
     let f = |c: u32| (f64::from(c) / f64::from(u32::MAX)) as f32;
     let alpha = f(a);
-    Some(Color32F::new(f(r) * alpha, f(g) * alpha, f(b) * alpha, alpha))
+    Some(Color32F::new(
+        f(r) * alpha,
+        f(g) * alpha,
+        f(b) * alpha,
+        alpha,
+    ))
 }
 
 /// The layer surfaces of `map` that are shown. Whatever draws a layer

@@ -1194,6 +1194,8 @@ mod tests {
             }
         }
 
+        // `LogRef` hashes by pointer, so its `RefCell` never changes a key.
+        #[allow(clippy::mutable_key_type)]
         fn refresh(&mut self, active: &[(u32, Option<u32>)]) -> HashMap<u32, Vec<TestHandle>> {
             let active_set: HashSet<u32> = active.iter().map(|&(s, _)| s).collect();
             let mut targets = HashSet::new();

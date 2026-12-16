@@ -586,6 +586,13 @@ pub struct OutputFrame<'a, 'f> {
     pub presented: Duration,
 }
 
+/// Whether a session on `output` has a frame waiting.
+pub fn capture_pending(sessions: &[CaptureSession], output: &Output) -> bool {
+    sessions
+        .iter()
+        .any(|capture| capture.is_for(output) && capture.pending.is_some())
+}
+
 /// Track damage for the output's sessions; fill frames that have some.
 pub fn capture_output<B: Backend + 'static>(
     sessions: &mut [CaptureSession],

@@ -520,14 +520,13 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         let dark = self.note_input();
         match event {
             InputEvent::Keyboard { event, .. } => {
-                match self.keyboard_key_to_action::<I>(event, dark) {
-                    // TODO Separate for different backends e.g. VtSwitch
-                    action => match action {
-                        KeyAction::VtSwitch(_)
-                        | KeyAction::None
-                        | KeyAction::Quit
-                        | KeyAction::Run(_) => self.process_common_key_action(action),
-                    },
+                let action = self.keyboard_key_to_action::<I>(event, dark);
+                // TODO Separate for different backends e.g. VtSwitch
+                match action {
+                    KeyAction::VtSwitch(_)
+                    | KeyAction::None
+                    | KeyAction::Quit
+                    | KeyAction::Run(_) => self.process_common_key_action(action),
                 }
             }
             // In the dark, nothing new starts. A touch whose down was

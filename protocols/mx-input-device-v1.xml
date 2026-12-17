@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mx_input_device_v1">
+  <copyright>
+    Copyright © 2026 Mecha Systems
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="mx_input_device_manager_v1" version="1">
+    <description summary="list the external input devices attached">
+      This interface tells a shell which external input devices are attached,
+      as they come and go: say, to hide an on-screen keyboard while a
+      physical one is plugged in.
+
+      Only external devices are listed: those on USB or Bluetooth, of a kind
+      this version knows. Built-in buttons and switches (power, volume, lid)
+      and virtual keyboards made by clients are never listed.
+
+      The global is meant for the shell and is not offered to sandboxed
+      clients.
+
+      On bind, the compositor announces every device already attached with
+      a device event each, then sends done. Later devices are announced as
+      they appear.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop listing devices">
+        Destroy the object. Device objects already announced stay valid and
+        must be destroyed by the client; no further devices are announced.
+      </description>
+    </request>
+
+    <event name="device">
+      <description summary="a device is attached">
+        A device appeared, or was already attached at bind. Its details
+        follow on the new object, ended by its done event.
+      </description>
+      <arg name="id" type="new_id" interface="mx_input_device_v1"/>
+    </event>
+
+    <event name="done">
+      <description summary="the initial list is complete">
+        Sent once, after the device events for the devices attached at
+        bind. A client can decide its initial state from here on.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="mx_input_device_v1" version="1">
+    <description summary="one external input device">
+      One attached device. Its details (kind, name, bus, and usb_id when
+      known) are sent at once after the manager's device event and ended by
+      done; until then the client should not act on it. When the device is
+      unplugged, removed is sent, and the client should destroy the object.
+    </description>
+
+    <enum name="kind">
+      <description summary="what the device is">
+        Later versions add more kinds, such as gamepad; a client bound at
+        this version is only ever sent these.
+      </description>
+      <entry name="keyboard" value="1" summary="a keyboard with typing keys"/>
+    </enum>
+
+    <enum name="bus">
+      <entry name="unknown" value="0" summary="the bus is not known"/>
+      <entry name="usb" value="1" summary="USB"/>
+      <entry name="bluetooth" value="2" summary="Bluetooth"/>
+      <entry name="other" value="3" summary="some other bus"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="forget the device">
+        Destroy the object. The compositor sends nothing more for it.
+      </description>
+    </request>
+
+    <event name="kind">
+      <description summary="what the device is"/>
+      <arg name="kind" type="uint" enum="kind"/>
+    </event>
+
+    <event name="name">
+      <description summary="the device's name, as the kernel reports it"/>
+      <arg name="name" type="string"/>
+    </event>
+
+    <event name="usb_id">
+      <description summary="the device's vendor and product ids">
+        The USB vendor and product ids (Bluetooth HID devices report them
+        too). Not sent when unknown.
+      </description>
+      <arg name="vendor" type="uint" summary="vendor id"/>
+      <arg name="product" type="uint" summary="product id"/>
+    </event>
+
+    <event name="bus">
+      <description summary="the bus the device is attached to"/>
+      <arg name="bus" type="uint" enum="bus"/>
+    </event>
+
+    <event name="done">
+      <description summary="the details are complete">
+        Sent once, after the device's other events.
+      </description>
+    </event>
+
+    <event name="removed">
+      <description summary="the device is gone">
+        The device was unplugged. Nothing more is sent for this object; the
+        client should destroy it.
+      </description>
+    </event>
+  </interface>
+</protocol>

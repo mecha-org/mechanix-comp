@@ -57,6 +57,7 @@ use crate::backend::renderer::{RendererChoice, choose_renderer, renderer_selecti
 use crate::backend::{Backend, CompRenderer, Wakeups, output_refresh};
 use crate::drawing::{PointerElement, cached_pointer_buffer};
 use crate::handlers::image_copy_capture::{OutputFrame, capture_output};
+use crate::handlers::input_device::{Bus, InputDeviceInfo, InputDeviceKind};
 use crate::render::{Element, OutputElements, output_elements};
 use crate::state::State;
 
@@ -442,6 +443,45 @@ impl UdevData {
 }
 
 /// Put `WAYLAND_DISPLAY` in the systemd and D-Bus activation environments.
+/// `KEY_A` (`linux/input.h`): a device with it has typing keys, unlike
+/// power, volume and lid "keyboards".
+const KEY_A: u32 = 30;
+
+/// The device as an external input device for `mx_input_device_manager_v1`,
+/// if it is one: a keyboard with typing keys on USB or Bluetooth.
+fn classify_input_device(device: &smithay::reexports::input::Device) -> Option<InputDeviceInfo> {
+    if !device.has_capability(DeviceCapability::Keyboard)
+        || device.keyboard_has_key(KEY_A) != Ok(true)
+    {
+        return None;
+    }
+    // libinput only reports the bus from 1.26 on; sysfs always does.
+    let bus = read_bustype(device.sysname()).map_or(Bus::Unknown, Bus::from_kernel);
+    if !bus.is_external() {
+        return None;
+    }
+    Some(InputDeviceInfo {
+        key: device.sysname().to_owned(),
+        kind: InputDeviceKind::Keyboard,
+        name: device.name().into_owned(),
+        usb_id: Some((device.id_vendor(), device.id_product())),
+        bus,
+    })
+}
+
+/// The kernel bus number of the input device `sysname` (`event5`).
+fn read_bustype(sysname: &str) -> Option<u16> {
+    let path = Path::new("/sys/class/input")
+        .join(sysname)
+        .join("device/id/bustype");
+    parse_bustype(&std::fs::read_to_string(path).ok()?)
+}
+
+/// sysfs writes the bus as four hex digits and a newline: `0003`.
+fn parse_bustype(s: &str) -> Option<u16> {
+    u16::from_str_radix(s.trim(), 16).ok()
+}
+
 fn export_wayland_display() {
     let status = Command::new("dbus-update-activation-environment")
         .args(["--systemd", "WAYLAND_DISPLAY"])
@@ -537,6 +577,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     data.backend_data.keyboards.push(device.clone());
                 }
+                if let Some(info) = classify_input_device(device) {
+                    data.input_device_added(info);
+                }
                 if device.has_capability(DeviceCapability::Pointer) {
                     // Mice report raw 1:1 deltas by default; a high-DPI gaming
                     // mouse then outruns the screen in milliseconds. Adaptive
@@ -546,10 +589,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = device.config_accel_set_speed(0.0);
                     }
                 }
-            } else if let InputEvent::DeviceRemoved { ref device } = event
-                && device.has_capability(DeviceCapability::Keyboard)
-            {
-                data.backend_data.keyboards.retain(|item| item != device);
+            } else if let InputEvent::DeviceRemoved { ref device } = event {
+                data.input_device_removed(device.sysname());
+                if device.has_capability(DeviceCapability::Keyboard) {
+                    data.backend_data.keyboards.retain(|item| item != device);
+                }
             }
 
             let cursor_visible = match event {
@@ -1471,8 +1515,16 @@ impl State<UdevData> {
 
 #[cfg(test)]
 mod tests {
-    use super::etna_swapchain_modifiers;
+    use super::{etna_swapchain_modifiers, parse_bustype};
     use smithay::backend::allocator::Modifier;
+
+    #[test]
+    fn bustype_is_sysfs_hex() {
+        assert_eq!(parse_bustype("0003\n"), Some(0x03));
+        assert_eq!(parse_bustype("0011"), Some(0x11));
+        assert_eq!(parse_bustype(""), None);
+        assert_eq!(parse_bustype("usb"), None);
+    }
 
     #[test]
     fn etna_swapchain_drops_implicit_modifier() {

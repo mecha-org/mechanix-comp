@@ -74,7 +74,9 @@ impl From<Bus> for mx_input_device_v1::Bus {
 /// One attached device, as the backend found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputDeviceInfo {
-    /// The backend's id for the device, unique while it is attached.
+    /// The physical device, unique while it is attached: every node of one
+    /// device (a keyboard's typing, media and power keys are often three)
+    /// shares it.
     pub key: String,
     pub kind: InputDeviceKind,
     pub name: String,
@@ -83,43 +85,79 @@ pub struct InputDeviceInfo {
     pub bus: Bus,
 }
 
+/// One physical device and its nodes.
+#[derive(Debug)]
+struct Group {
+    /// What is announced: what its first node said of itself.
+    info: InputDeviceInfo,
+    /// The backend's id of each node.
+    nodes: Vec<String>,
+}
+
 /// The attached devices, and every handle announced for one.
+///
+/// A device is listed as soon as its first node appears, and goes with its
+/// last. Plenty of mouse receivers and remotes declare a whole keyboard's
+/// keys: no capability tells them from a real keyboard, so telling them
+/// apart is left to the client.
 #[derive(Debug)]
 pub struct Devices<C> {
-    devices: Vec<InputDeviceInfo>,
+    groups: Vec<Group>,
     handles: Vec<(C, String)>,
 }
 
 impl<C> Default for Devices<C> {
     fn default() -> Self {
         Self {
-            devices: Vec::new(),
+            groups: Vec::new(),
             handles: Vec::new(),
         }
     }
 }
 
 impl<C: PartialEq> Devices<C> {
+    /// The listed devices.
     pub fn iter(&self) -> impl Iterator<Item = &InputDeviceInfo> {
-        self.devices.iter()
+        self.groups.iter().map(|g| &g.info)
     }
 
-    /// Add a device. One already listed under the same key is replaced,
-    /// and the handles announced for it returned, to be told it is gone.
-    pub fn add(&mut self, info: InputDeviceInfo) -> Vec<C> {
-        let stale = self.remove(&info.key).unwrap_or_default();
-        self.devices.push(info);
-        stale
+    /// A node appeared: its device, if this is the device's first node and
+    /// the device is to be announced.
+    pub fn add_node(&mut self, node: &str, info: InputDeviceInfo) -> Option<InputDeviceInfo> {
+        if self
+            .groups
+            .iter()
+            .any(|g| g.nodes.iter().any(|n| n == node))
+        {
+            return None;
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.info.key == info.key) {
+            g.nodes.push(node.to_owned());
+            return None;
+        }
+        self.groups.push(Group {
+            info: info.clone(),
+            nodes: vec![node.to_owned()],
+        });
+        Some(info)
     }
 
-    /// Remove a device: the handles announced for it, or `None` if it was
-    /// not listed.
-    pub fn remove(&mut self, key: &str) -> Option<Vec<C>> {
-        let i = self.devices.iter().position(|d| d.key == key)?;
-        self.devices.remove(i);
+    /// A node went away. When it was its device's last, the device goes
+    /// too: its handles, to be told it is gone.
+    pub fn remove_node(&mut self, node: &str) -> Option<Vec<C>> {
+        let i = self
+            .groups
+            .iter()
+            .position(|g| g.nodes.iter().any(|n| n == node))?;
+        let g = &mut self.groups[i];
+        g.nodes.retain(|n| n != node);
+        if !g.nodes.is_empty() {
+            return None;
+        }
+        let key = self.groups.remove(i).info.key;
         let (gone, kept) = std::mem::take(&mut self.handles)
             .into_iter()
-            .partition(|(_, k)| k == key);
+            .partition(|(_, k)| *k == key);
         self.handles = kept;
         Some(gone.into_iter().map(|(c, _)| c).collect())
     }
@@ -181,8 +219,13 @@ where
 }
 
 impl<BackendData: Backend + 'static> State<BackendData> {
-    /// A device was attached: list it and tell every bound manager.
-    pub fn input_device_added(&mut self, info: InputDeviceInfo) {
+    /// A node of an external device appeared: list its device, if new, and
+    /// tell every bound manager.
+    pub fn input_device_node_added(&mut self, node: &str, info: InputDeviceInfo) {
+        let state = &mut self.input_devices;
+        let Some(info) = state.devices.add_node(node, info) else {
+            return;
+        };
         info!(
             name = %info.name,
             kind = ?info.kind,
@@ -190,10 +233,6 @@ impl<BackendData: Backend + 'static> State<BackendData> {
             usb_id = ?info.usb_id.map(|(v, p)| format!("{v:04x}:{p:04x}")),
             "Input device attached"
         );
-        let state = &mut self.input_devices;
-        for stale in state.devices.add(info.clone()) {
-            stale.removed();
-        }
         for manager in &state.managers {
             match announce::<Self>(&self.display_handle, manager, &info) {
                 Some(handle) => state.devices.attach(handle, &info.key),
@@ -202,13 +241,13 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         }
     }
 
-    /// A device was detached: tell every handle for it. A device that was
-    /// never listed is ignored.
-    pub fn input_device_removed(&mut self, key: &str) {
-        let Some(handles) = self.input_devices.devices.remove(key) else {
+    /// A node went away: when its device was listed and this was its last
+    /// node, tell every handle for it.
+    pub fn input_device_node_removed(&mut self, node: &str) {
+        let Some(handles) = self.input_devices.devices.remove_node(node) else {
             return;
         };
-        info!(key, "Input device detached");
+        info!(node, "Input device detached");
         for handle in handles {
             handle.removed();
         }
@@ -307,64 +346,73 @@ impl<BackendData: Backend + 'static> Dispatch2<MxInputDeviceV1, State<BackendDat
 mod tests {
     use super::*;
 
-    fn kbd(key: &str) -> InputDeviceInfo {
+    fn kbd(key: &str, name: &str) -> InputDeviceInfo {
         InputDeviceInfo {
             key: key.into(),
             kind: InputDeviceKind::Keyboard,
-            name: format!("Keyboard {key}"),
+            name: name.into(),
             usb_id: Some((0x046d, 0xc31c)),
             bus: Bus::Usb,
         }
     }
 
-    #[test]
-    fn add_then_remove_returns_its_handles() {
-        let mut d = Devices::<u32>::default();
-        assert!(d.add(kbd("event5")).is_empty());
-        d.attach(1, "event5");
-        d.attach(2, "event5");
-        assert_eq!(d.remove("event5"), Some(vec![1, 2]));
-        assert_eq!(d.iter().count(), 0);
+    fn names(d: &Devices<u32>) -> Vec<&str> {
+        d.iter().map(|i| i.name.as_str()).collect()
     }
 
     #[test]
-    fn removing_one_of_two_keeps_the_other() {
+    fn a_device_is_listed_on_its_first_node() {
         let mut d = Devices::<u32>::default();
-        d.add(kbd("event5"));
-        d.add(kbd("event6"));
-        d.attach(1, "event5");
-        d.attach(2, "event6");
-        assert_eq!(d.remove("event5"), Some(vec![1]));
-        let keys: Vec<_> = d.iter().map(|i| i.key.as_str()).collect();
-        assert_eq!(keys, ["event6"]);
-        assert_eq!(d.remove("event6"), Some(vec![2]));
+        let new = d.add_node("event5", kbd("usb1", "Keyboard"));
+        assert_eq!(new.map(|i| i.key), Some("usb1".into()), "announced at once");
+        assert_eq!(names(&d), ["Keyboard"]);
+        assert!(
+            d.add_node("event5", kbd("usb1", "Keyboard")).is_none(),
+            "added once"
+        );
     }
 
     #[test]
-    fn removing_an_unknown_device_is_ignored() {
+    fn nodes_of_one_device_are_one_device() {
         let mut d = Devices::<u32>::default();
-        d.add(kbd("event5"));
-        assert_eq!(d.remove("event9"), None);
-        assert_eq!(d.iter().count(), 1);
+        assert!(d.add_node("event18", kbd("usb3", "Keyboard")).is_some());
+        assert!(d.add_node("event22", kbd("usb3", "Keyboard")).is_none());
+        assert!(d.add_node("event23", kbd("usb3", "Keyboard")).is_none());
+        assert_eq!(names(&d), ["Keyboard"]);
+        d.attach(1, "usb3");
+        assert_eq!(d.remove_node("event18"), None, "other nodes remain");
+        assert_eq!(d.remove_node("event23"), None);
+        assert_eq!(d.remove_node("event22"), Some(vec![1]), "the last node");
+        assert!(names(&d).is_empty());
     }
 
     #[test]
-    fn adding_a_listed_key_again_replaces_it() {
+    fn removing_one_of_two_devices_keeps_the_other() {
         let mut d = Devices::<u32>::default();
-        d.add(kbd("event5"));
-        d.attach(1, "event5");
-        assert_eq!(d.add(kbd("event5")), vec![1], "the stale handle is gone");
-        assert_eq!(d.iter().count(), 1);
+        d.add_node("event5", kbd("usb1", "A"));
+        d.add_node("event6", kbd("usb2", "B"));
+        d.attach(1, "usb1");
+        d.attach(2, "usb2");
+        assert_eq!(d.remove_node("event5"), Some(vec![1]));
+        assert_eq!(names(&d), ["B"]);
+    }
+
+    #[test]
+    fn removing_an_unknown_node_is_ignored() {
+        let mut d = Devices::<u32>::default();
+        d.add_node("event5", kbd("usb1", "A"));
+        assert_eq!(d.remove_node("event9"), None);
+        assert_eq!(names(&d), ["A"]);
     }
 
     #[test]
     fn a_destroyed_handle_is_not_told_of_removal() {
         let mut d = Devices::<u32>::default();
-        d.add(kbd("event5"));
-        d.attach(1, "event5");
-        d.attach(2, "event5");
+        d.add_node("event5", kbd("usb1", "A"));
+        d.attach(1, "usb1");
+        d.attach(2, "usb1");
         d.detach(&1);
-        assert_eq!(d.remove("event5"), Some(vec![2]));
+        assert_eq!(d.remove_node("event5"), Some(vec![2]));
     }
 
     #[test]

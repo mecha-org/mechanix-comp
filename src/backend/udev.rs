@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -442,7 +442,6 @@ impl UdevData {
     }
 }
 
-/// Put `WAYLAND_DISPLAY` in the systemd and D-Bus activation environments.
 /// `KEY_A` (`linux/input.h`): a device with it has typing keys, unlike
 /// power, volume and lid "keyboards".
 const KEY_A: u32 = 30;
@@ -460,13 +459,35 @@ fn classify_input_device(device: &smithay::reexports::input::Device) -> Option<I
     if !bus.is_external() {
         return None;
     }
+    // One physical device has several nodes (typing, media, system keys),
+    // often more than one declaring typing keys: key them by the device.
+    let key = physical_device(device.sysname())
+        .map_or_else(|| device.sysname().to_owned(), |p| p.display().to_string());
     Some(InputDeviceInfo {
-        key: device.sysname().to_owned(),
+        key,
         kind: InputDeviceKind::Keyboard,
         name: device.name().into_owned(),
         usb_id: Some((device.id_vendor(), device.id_product())),
         bus,
     })
+}
+
+/// The sysfs path of the physical device the input device `sysname`
+/// (`event5`) belongs to: the USB device for USB, whatever its interface;
+/// otherwise the parent of the HID device (a Bluetooth connection).
+fn physical_device(sysname: &str) -> Option<PathBuf> {
+    let input =
+        std::fs::canonicalize(Path::new("/sys/class/input").join(sysname).join("device")).ok()?;
+    Some(physical_ancestor(&input, |p| p.join("idVendor").is_file())?.to_path_buf())
+}
+
+/// The first ancestor of `input` (`…/input/input7`) that `is_usb_device`,
+/// else the parent of its HID device: `input`'s grandparent's parent.
+fn physical_ancestor(input: &Path, is_usb_device: impl Fn(&Path) -> bool) -> Option<&Path> {
+    input
+        .ancestors()
+        .find(|p| is_usb_device(p))
+        .or_else(|| input.parent()?.parent()?.parent())
 }
 
 /// The kernel bus number of the input device `sysname` (`event5`).
@@ -482,6 +503,7 @@ fn parse_bustype(s: &str) -> Option<u16> {
     u16::from_str_radix(s.trim(), 16).ok()
 }
 
+/// Put `WAYLAND_DISPLAY` in the systemd and D-Bus activation environments.
 fn export_wayland_display() {
     let status = Command::new("dbus-update-activation-environment")
         .args(["--systemd", "WAYLAND_DISPLAY"])
@@ -578,7 +600,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     data.backend_data.keyboards.push(device.clone());
                 }
                 if let Some(info) = classify_input_device(device) {
-                    data.input_device_added(info);
+                    data.input_device_node_added(device.sysname(), info);
                 }
                 if device.has_capability(DeviceCapability::Pointer) {
                     // Mice report raw 1:1 deltas by default; a high-DPI gaming
@@ -590,7 +612,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             } else if let InputEvent::DeviceRemoved { ref device } = event {
-                data.input_device_removed(device.sysname());
+                data.input_device_node_removed(device.sysname());
                 if device.has_capability(DeviceCapability::Keyboard) {
                     data.backend_data.keyboards.retain(|item| item != device);
                 }
@@ -1515,7 +1537,31 @@ impl State<UdevData> {
 
 #[cfg(test)]
 mod tests {
-    use super::{etna_swapchain_modifiers, parse_bustype};
+    use super::{etna_swapchain_modifiers, parse_bustype, physical_ancestor};
+    use std::path::Path;
+
+    #[test]
+    fn nodes_on_two_usb_interfaces_share_the_usb_device() {
+        let usb = "/sys/devices/pci0000:00/0000:00:14.0/usb3/3-11";
+        let is_usb = |p: &Path| p == Path::new(usb);
+        for input in [
+            "3-11:1.0/0003:1044:7A3F.0006/input/input25",
+            "3-11:1.2/0003:1044:7A3F.0008/input/input29",
+        ] {
+            let input = Path::new(usb).join(input);
+            assert_eq!(physical_ancestor(&input, is_usb), Some(Path::new(usb)));
+        }
+    }
+
+    #[test]
+    fn a_bluetooth_node_belongs_to_its_connection() {
+        let input =
+            Path::new("/sys/devices/x/bluetooth/hci0/hci0:256/0005:046D:B342.0009/input/input40");
+        assert_eq!(
+            physical_ancestor(input, |_| false),
+            Some(Path::new("/sys/devices/x/bluetooth/hci0/hci0:256"))
+        );
+    }
     use smithay::backend::allocator::Modifier;
 
     #[test]

@@ -33,12 +33,17 @@
       this version knows. Built-in buttons and switches (power, volume, lid)
       and virtual keyboards made by clients are never listed.
 
+      A device is one physical device, however many kernel input nodes it
+      has, and is announced as soon as it is attached. Many mouse receivers
+      and remotes declare a whole keyboard's keys, so they are listed as
+      keyboards too; telling them apart is left to the client.
+
       The global is meant for the shell and is not offered to sandboxed
       clients.
 
       On bind, the compositor announces every device already attached with
       a device event each, then sends done. Later devices are announced as
-      they appear.
+      they are attached.
     </description>
 
     <request name="destroy" type="destructor">
@@ -50,7 +55,7 @@
 
     <event name="device">
       <description summary="a device is attached">
-        A device appeared, or was already attached at bind. Its details
+        A device was attached, or was already attached at bind. Its details
         follow on the new object, ended by its done event.
       </description>
       <arg name="id" type="new_id" interface="mx_input_device_v1"/>

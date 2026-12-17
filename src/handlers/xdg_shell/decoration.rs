@@ -16,6 +16,10 @@ impl<BackendData: Backend + 'static> XdgDecorationHandler for State<BackendData>
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         self.set_decoration_mode(toplevel, Mode::ServerSide);
     }
+
+    /// The client draws its own decorations again. Smithay has already reset the mode and we
+    /// draw none, so there's nothing to change.
+    fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 }
 
 impl<BackendData: Backend + 'static> State<BackendData> {

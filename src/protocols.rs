@@ -27,6 +27,8 @@ macro_rules! wayland_protocol {
 
 wayland_protocol!(accelerators, "protocols/mx-accelerators-v1.xml", []);
 
+wayland_protocol!(input_device, "protocols/mx-input-device-v1.xml", []);
+
 wayland_protocol!(
     thumbnail_view,
     "protocols/mx-thumbnail-view-v1.xml",

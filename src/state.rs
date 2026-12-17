@@ -86,6 +86,7 @@ use crate::config::Config;
 use crate::handlers::accelerators::KeyboardGrabState;
 use crate::handlers::foreign_toplevel::ForeignToplevelManagerState;
 use crate::handlers::image_copy_capture::CaptureSession;
+use crate::handlers::input_device::InputDeviceState;
 use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::shell_surface::{osk_role_held, shown_layers};
 use crate::handlers::thumbnail_view::ThumbnailViewState;
@@ -232,6 +233,8 @@ pub struct State<BackendData: Backend + 'static> {
     pub thumbnail_view: ThumbnailViewState,
     /// `mx_accelerators_v1` grabs and their repeat.
     pub keyboard_grabs: KeyboardGrabState,
+    /// External input devices, for `mx_input_device_manager_v1`.
+    pub input_devices: InputDeviceState,
 
     pub seat: Seat<Self>,
     pub suppressed_keys: Vec<Keysym>,
@@ -353,6 +356,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
             ImageCopyCaptureState::new_with_filter::<Self, _>(&dh, client_is_unrestricted);
         let thumbnail_view = ThumbnailViewState::new::<Self>(&dh);
         let keyboard_grabs = KeyboardGrabState::new::<Self>(&dh);
+        let input_devices = InputDeviceState::new::<Self>(&dh);
         crate::handlers::shell_surface::init_shell_surface_manager::<Self>(&dh);
 
         let socket_name = Self::init_wayland_listener(display, event_loop);
@@ -378,6 +382,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
             capture_sessions: Vec::new(),
             thumbnail_view,
             keyboard_grabs,
+            input_devices,
             idle_inhibitors: HashMap::new(),
             display_handle: dh,
             space,

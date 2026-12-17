@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,7 @@ use crate::backend::renderer::{RendererChoice, choose_renderer, renderer_selecti
 use crate::backend::{Backend, CompRenderer, Wakeups, output_refresh};
 use crate::drawing::{PointerElement, cached_pointer_buffer};
 use crate::handlers::image_copy_capture::{OutputFrame, capture_output};
+use crate::handlers::input_device::{Bus, InputDeviceInfo, InputDeviceKind};
 use crate::render::{Element, OutputElements, output_elements};
 use crate::state::State;
 
@@ -441,6 +442,67 @@ impl UdevData {
     }
 }
 
+/// `KEY_A` (`linux/input.h`): a device with it has typing keys, unlike
+/// power, volume and lid "keyboards".
+const KEY_A: u32 = 30;
+
+/// The device as an external input device for `mx_input_device_manager_v1`,
+/// if it is one: a keyboard with typing keys on USB or Bluetooth.
+fn classify_input_device(device: &smithay::reexports::input::Device) -> Option<InputDeviceInfo> {
+    if !device.has_capability(DeviceCapability::Keyboard)
+        || device.keyboard_has_key(KEY_A) != Ok(true)
+    {
+        return None;
+    }
+    // libinput only reports the bus from 1.26 on; sysfs always does.
+    let bus = read_bustype(device.sysname()).map_or(Bus::Unknown, Bus::from_kernel);
+    if !bus.is_external() {
+        return None;
+    }
+    // One physical device has several nodes (typing, media, system keys),
+    // often more than one declaring typing keys: key them by the device.
+    let key = physical_device(device.sysname())
+        .map_or_else(|| device.sysname().to_owned(), |p| p.display().to_string());
+    Some(InputDeviceInfo {
+        key,
+        kind: InputDeviceKind::Keyboard,
+        name: device.name().into_owned(),
+        usb_id: Some((device.id_vendor(), device.id_product())),
+        bus,
+    })
+}
+
+/// The sysfs path of the physical device the input device `sysname`
+/// (`event5`) belongs to: the USB device for USB, whatever its interface;
+/// otherwise the parent of the HID device (a Bluetooth connection).
+fn physical_device(sysname: &str) -> Option<PathBuf> {
+    let input =
+        std::fs::canonicalize(Path::new("/sys/class/input").join(sysname).join("device")).ok()?;
+    Some(physical_ancestor(&input, |p| p.join("idVendor").is_file())?.to_path_buf())
+}
+
+/// The first ancestor of `input` (`…/input/input7`) that `is_usb_device`,
+/// else the parent of its HID device: `input`'s grandparent's parent.
+fn physical_ancestor(input: &Path, is_usb_device: impl Fn(&Path) -> bool) -> Option<&Path> {
+    input
+        .ancestors()
+        .find(|p| is_usb_device(p))
+        .or_else(|| input.parent()?.parent()?.parent())
+}
+
+/// The kernel bus number of the input device `sysname` (`event5`).
+fn read_bustype(sysname: &str) -> Option<u16> {
+    let path = Path::new("/sys/class/input")
+        .join(sysname)
+        .join("device/id/bustype");
+    parse_bustype(&std::fs::read_to_string(path).ok()?)
+}
+
+/// sysfs writes the bus as four hex digits and a newline: `0003`.
+fn parse_bustype(s: &str) -> Option<u16> {
+    u16::from_str_radix(s.trim(), 16).ok()
+}
+
 /// Put `WAYLAND_DISPLAY` in the systemd and D-Bus activation environments.
 fn export_wayland_display() {
     let status = Command::new("dbus-update-activation-environment")
@@ -537,6 +599,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     data.backend_data.keyboards.push(device.clone());
                 }
+                if let Some(info) = classify_input_device(device) {
+                    data.input_device_node_added(device.sysname(), info);
+                }
                 if device.has_capability(DeviceCapability::Pointer) {
                     // Mice report raw 1:1 deltas by default; a high-DPI gaming
                     // mouse then outruns the screen in milliseconds. Adaptive
@@ -546,10 +611,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = device.config_accel_set_speed(0.0);
                     }
                 }
-            } else if let InputEvent::DeviceRemoved { ref device } = event
-                && device.has_capability(DeviceCapability::Keyboard)
-            {
-                data.backend_data.keyboards.retain(|item| item != device);
+            } else if let InputEvent::DeviceRemoved { ref device } = event {
+                data.input_device_node_removed(device.sysname());
+                if device.has_capability(DeviceCapability::Keyboard) {
+                    data.backend_data.keyboards.retain(|item| item != device);
+                }
             }
 
             let cursor_visible = match event {
@@ -1471,8 +1537,40 @@ impl State<UdevData> {
 
 #[cfg(test)]
 mod tests {
-    use super::etna_swapchain_modifiers;
+    use super::{etna_swapchain_modifiers, parse_bustype, physical_ancestor};
+    use std::path::Path;
+
+    #[test]
+    fn nodes_on_two_usb_interfaces_share_the_usb_device() {
+        let usb = "/sys/devices/pci0000:00/0000:00:14.0/usb3/3-11";
+        let is_usb = |p: &Path| p == Path::new(usb);
+        for input in [
+            "3-11:1.0/0003:1044:7A3F.0006/input/input25",
+            "3-11:1.2/0003:1044:7A3F.0008/input/input29",
+        ] {
+            let input = Path::new(usb).join(input);
+            assert_eq!(physical_ancestor(&input, is_usb), Some(Path::new(usb)));
+        }
+    }
+
+    #[test]
+    fn a_bluetooth_node_belongs_to_its_connection() {
+        let input =
+            Path::new("/sys/devices/x/bluetooth/hci0/hci0:256/0005:046D:B342.0009/input/input40");
+        assert_eq!(
+            physical_ancestor(input, |_| false),
+            Some(Path::new("/sys/devices/x/bluetooth/hci0/hci0:256"))
+        );
+    }
     use smithay::backend::allocator::Modifier;
+
+    #[test]
+    fn bustype_is_sysfs_hex() {
+        assert_eq!(parse_bustype("0003\n"), Some(0x03));
+        assert_eq!(parse_bustype("0011"), Some(0x11));
+        assert_eq!(parse_bustype(""), None);
+        assert_eq!(parse_bustype("usb"), None);
+    }
 
     #[test]
     fn etna_swapchain_drops_implicit_modifier() {

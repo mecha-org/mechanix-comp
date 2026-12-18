@@ -8,7 +8,7 @@ members = ["."]
 
 [dependencies.smithay]
 git = "https://github.com/mecha-org/smithay"
-rev = "f047185d465a3bd83c6a8f436765cb42e24b22ec"
+rev = "c3e6de716904253def54922c5126e397a2ba44ef"
 default-features = false
 features = [
   "backend_winit",
@@ -26,7 +26,7 @@ features = [
 
 [dependencies.smithay-drm-extras]
 git = "https://github.com/mecha-org/smithay"
-rev = "f047185d465a3bd83c6a8f436765cb42e24b22ec"
+rev = "c3e6de716904253def54922c5126e397a2ba44ef"
 default-features = false
 
 [dependencies]

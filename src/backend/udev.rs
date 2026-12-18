@@ -56,7 +56,7 @@ use tracing::{error, info, warn};
 use crate::backend::renderer::{RendererChoice, choose_renderer, renderer_selection_log};
 use crate::backend::{Backend, CompRenderer, Wakeups, output_refresh};
 use crate::drawing::{PointerElement, cached_pointer_buffer};
-use crate::handlers::image_copy_capture::{OutputFrame, capture_output};
+use crate::handlers::image_copy_capture::{OutputFrame, capture_output, capture_pending};
 use crate::render::{Element, OutputElements, output_elements};
 use crate::state::State;
 
@@ -1107,16 +1107,57 @@ impl State<UdevData> {
         }
     }
 
+    /// With the display off nothing is scanned out, but captures still get
+    /// frames (a session's first may not wait for a change): the scene is drawn
+    /// straight into their buffers, without the pointer.
+    fn capture_while_off(&mut self, output: &Output) {
+        if !capture_pending(&self.capture_sessions, output) {
+            return;
+        }
+        let visible = self.visible_surfaces(output);
+        let stack_mode = self.stack_mode(output);
+        let locked = self.is_locked();
+        let presented: Duration = self.clock.now().into();
+        let Some(renderer) = self.backend_data.renderer.as_mut() else {
+            return;
+        };
+        let (elements, clear_color) = output_elements(
+            renderer,
+            &self.space,
+            output,
+            locked,
+            &self.lock_surfaces,
+            &self.toplevels,
+            &visible,
+            stack_mode,
+            &self.thumbnail_view,
+            Vec::new(),
+        );
+        capture_output(
+            &mut self.capture_sessions,
+            renderer,
+            &self.loop_handle,
+            OutputFrame {
+                output,
+                elements: &elements,
+                clear_color,
+                composited: None,
+                presented,
+            },
+        );
+    }
+
     /// Render one CRTC: queue a pageflip on damage, deliver frame callbacks otherwise.
     fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let Some(output) = self.output_for_crtc(node, crtc) else {
             return;
         };
 
-        if self.output_power.is_off(&output) {
+        if self.backend_data.paused {
             return;
         }
-        if self.backend_data.paused {
+        if self.output_power.is_off(&output) {
+            self.capture_while_off(&output);
             return;
         }
 

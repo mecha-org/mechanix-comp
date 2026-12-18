@@ -431,10 +431,10 @@ pub struct StackMode {
 pub(crate) enum Slot {
     Prompt,
     Scrim,
-    Edge,
     Bar,
     Osd,
     Panel,
+    Edge,
     Keyboard,
     View,
     Overlay,
@@ -520,12 +520,12 @@ impl<'a> StackingOrder<'a> {
         }
     }
 
-    /// Front to back, by [`Slot`]: prompts, their scrim, edges and bars, OSDs, panels, the
-    /// keyboard, views, other Overlay layers, a fullscreen family, other Top
-    /// layers, Bottom/Background popups, other windows, Bottom/Background
-    /// surfaces; the keyboard moves directly above the role with the focus
-    /// ([`order_key`]). Within a slot, newest first. Hidden layer surfaces
-    /// are left out.
+    /// Front to back, by [`Slot`]: prompts, their scrim, bars, OSDs, panels,
+    /// edges, the keyboard, views, other Overlay layers, a fullscreen family,
+    /// other Top layers, Bottom/Background popups, other windows,
+    /// Bottom/Background surfaces; the keyboard moves directly above the role
+    /// with the focus ([`order_key`]). Within a slot, newest first. Hidden
+    /// layer surfaces are left out.
     pub fn iter(&self) -> impl Iterator<Item = Stacked<'_>> {
         let popups = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
         let own = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
@@ -727,25 +727,26 @@ fn non_exclusive_zone_without_osk(
 mod tests {
     use super::*;
 
-    /// A panel goes over the keyboard and views, under OSDs and the bar, as
-    /// the protocol orders the roles.
+    /// A panel goes over edge regions, the keyboard and views, under OSDs
+    /// and the bar, as the protocol orders the roles.
     #[test]
     fn a_panel_stacks_between_osds_and_the_keyboard() {
         let slot = |role| slot_of(role).unwrap();
         assert!(slot(ShellRole::Bar) < slot(ShellRole::Panel));
         assert!(slot(ShellRole::Osd) < slot(ShellRole::Panel));
-        assert!(slot(ShellRole::Panel) < slot(ShellRole::Osk));
+        assert!(slot(ShellRole::Panel) < slot(ShellRole::Edge));
+        assert!(slot(ShellRole::Edge) < slot(ShellRole::Osk));
         assert!(slot(ShellRole::Panel) < slot(ShellRole::View));
     }
 
-    /// A scrim goes directly beneath prompts, over the edges and the bar it
-    /// covers; a keyboard typing into a prompt stays over it.
+    /// A scrim goes directly beneath prompts, over the bar and everything
+    /// below it; a keyboard typing into a prompt stays over it.
     #[test]
     fn a_scrim_stacks_directly_beneath_prompts() {
         let slot = |role| slot_of(role).unwrap();
         assert!(slot(ShellRole::Prompt) < Slot::Scrim);
-        assert!(Slot::Scrim < slot(ShellRole::Edge));
         assert!(Slot::Scrim < slot(ShellRole::Bar));
+        assert!(Slot::Scrim < slot(ShellRole::Edge));
         let keyboard = order_key(Slot::Keyboard, Some(Slot::Prompt));
         assert!(keyboard < order_key(Slot::Scrim, Some(Slot::Prompt)));
     }
@@ -757,9 +758,9 @@ mod tests {
         let key = |slot| order_key(slot, Some(Slot::Panel));
         let keyboard = key(Slot::Keyboard);
         assert!(keyboard < key(Slot::Panel));
-        // Edges and bars still work over it: swipes from the bottom edge,
-        // in the gap under the keys, aren't lost while a panel is typed in.
-        assert!(key(Slot::Edge) < keyboard);
+        // Panels stack over edge regions, so the keyboard typing into a
+        // panel does too, while bars and OSDs remain in front of it.
+        assert!(keyboard < key(Slot::Edge));
         assert!(key(Slot::Bar) < keyboard);
         assert!(key(Slot::Osd) < keyboard);
 

@@ -1,7 +1,6 @@
-//! Stopping on SIGTERM or SIGINT as the Quit key does: the event loop
-//! returns, so the compositor's state drops (the Wayland socket goes, and
-//! systemd hears it is stopping) instead of the process dying wherever the
-//! signal lands.
+//! Stopping cleanly on SIGTERM or SIGINT: the event loop returns, so the
+//! compositor's state drops (the Wayland socket goes, and systemd hears it is
+//! stopping) instead of the process dying wherever the signal lands.
 
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::signals::{Signal, Signals};

@@ -1094,7 +1094,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
 
     /// The keyboard focus target: the top-most `Exclusive` layer (Overlay/Top),
     /// else the opened/clicked `OnDemand` layer, else the active window,
-    /// unless its output shows home.
+    /// unless its output shows home, else home.
     fn compute_keyboard_focus(&self) -> Option<WlSurface> {
         for kind in [Layer::Overlay, Layer::Top] {
             if let Some(surface) = self.topmost_exclusive_layer(kind) {
@@ -1111,6 +1111,26 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         self.active_window
             .clone()
             .filter(|surface| surface.is_alive() && !self.under_home(surface))
+            .or_else(|| self.shown_home())
+    }
+
+    /// The layer surface that shows home, on an output showing it, if it
+    /// takes the keyboard `OnDemand`. Showing home is asking for it, so it
+    /// needs no click.
+    fn shown_home(&self) -> Option<WlSurface> {
+        self.home_watchers
+            .iter()
+            .map(|(_, surface)| surface)
+            .find(|surface| {
+                self.is_mapped_on_demand_layer(surface)
+                    && self.space.outputs().any(|output| {
+                        self.showing_home.contains(output)
+                            && layer_map_for_output(output)
+                                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                                .is_some()
+                    })
+            })
+            .cloned()
     }
 
     /// The top-most mapped layer on `kind` with `Exclusive` keyboard

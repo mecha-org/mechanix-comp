@@ -9,7 +9,6 @@ use smithay::wayland::virtual_keyboard::{
 use tracing::{debug, warn};
 
 use crate::backend::Backend;
-use crate::input::KeyAction;
 use crate::state::State;
 
 impl<BackendData: Backend + 'static> TextInputActivation for State<BackendData> {}
@@ -40,12 +39,9 @@ impl<BackendData: Backend + 'static> VirtualKeyboardHandler for State<BackendDat
             }
             InputEvent::Keyboard { event } => {
                 let dark = self.note_input();
-                match self.keyboard_key_to_action::<VirtualKeyboardBackend>(event, dark) {
-                    // A client must not move the session off its VT.
-                    KeyAction::VtSwitch(vt) => {
-                        debug!(vt, "ignoring a VT switch from a virtual keyboard")
-                    }
-                    action => self.process_common_key_action(action),
+                // A client must not move the session off its VT.
+                if let Some(vt) = self.on_key::<VirtualKeyboardBackend>(event, dark) {
+                    debug!(vt, "ignoring a VT switch from a virtual keyboard");
                 }
             }
             _ => {}

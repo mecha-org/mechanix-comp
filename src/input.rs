@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::time::Duration;
 
 use smithay::{
@@ -9,7 +8,7 @@ use smithay::{
     },
     desktop::{WindowSurfaceType, layer_map_for_output},
     input::{
-        keyboard::{FilterResult, Keysym, ModifiersState, keysyms, xkb},
+        keyboard::{FilterResult, Keysym, keysyms, xkb},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
         touch::{
             DownEvent, GrabStartData, MotionEvent as TouchMotion, OrientationEvent, ShapeEvent,
@@ -26,7 +25,7 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER},
     wayland::shell::wlr_layer::{Anchor, KeyboardInteractivity},
 };
-use tracing::{debug, error, info};
+use tracing::debug;
 
 use crate::backend::Backend;
 use crate::layout::{Slot, StackEntry, StackingOrder, role_slot};
@@ -148,38 +147,14 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         (None, edge)
     }
 
-    pub(crate) fn process_common_key_action(&mut self, action: KeyAction) {
-        match action {
-            KeyAction::None => (),
-
-            KeyAction::VtSwitch(vt) => {
-                self.backend_data.change_vt(vt);
-            }
-
-            KeyAction::Quit => {
-                info!("Quitting.");
-                self.loop_signal.stop();
-            }
-
-            KeyAction::Run(cmd) => {
-                info!(cmd, "Starting program");
-
-                if let Err(e) = Command::new(&cmd)
-                    .envs(self.socket_name.to_str().map(|v| ("WAYLAND_DISPLAY", v)))
-                    .spawn()
-                {
-                    error!(cmd, err = %e, "Failed to start program");
-                }
-            }
-        }
-    }
-
+    /// Send a key to whoever it is for: an accelerator's owner, else the
+    /// focused client. Returns the VT it asks to switch to instead, if any.
     /// `dark`: every output is off (see [`Self::note_input`]).
-    pub(crate) fn keyboard_key_to_action<B: InputBackend>(
+    pub(crate) fn on_key<B: InputBackend>(
         &mut self,
         evt: B::KeyboardKeyEvent,
         dark: bool,
-    ) -> KeyAction {
+    ) -> Option<i32> {
         let keycode = evt.key_code();
         let state = evt.state();
         debug!(?keycode, ?state, "key");
@@ -188,7 +163,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         let mut suppressed_keys = self.suppressed_keys.clone();
         let keyboard = self.seat.get_keyboard().unwrap();
 
-        let action = keyboard
+        let vt = keyboard
             .input(
                 self,
                 keycode,
@@ -196,9 +171,9 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                 serial,
                 time,
                 |state_, modifiers, handle| {
-                    // `modified_sym` as-is: shifted-letter grabs like
-                    // `<Shift>a` may not match; only volume keys matter now.
-                    let keysym = handle.modified_sym();
+                    // Shift still counts: `<Shift>D` matches, `<Shift>d`
+                    // doesn't.
+                    let keysym = without_caps_lock(handle.modified_sym(), modifiers.caps_lock);
 
                     debug!(
                         ?state,
@@ -213,41 +188,39 @@ impl<BackendData: Backend + 'static> State<BackendData> {
                     // so that we can decide on a release if the key
                     // should be forwarded to the client or not.
                     if let KeyState::Pressed = state {
-                        // Accelerator grabs win over shortcuts, shortcut
-                        // inhibitors, the lock screen and the dark.
-                        // Anything else pressed in the dark is dropped,
-                        // its release too.
-                        if state_.grab_press(keysym, modifiers.into(), time.millis()) || dark {
+                        // Accelerator grabs win over VT switches, shortcut
+                        // inhibitors and the lock screen; in the dark, only
+                        // those of hardware keys. Anything else pressed in
+                        // the dark is dropped, its release too.
+                        let grabbed = (!dark || is_hardware_key(keysym))
+                            && state_.grab_press(keysym, modifiers.into(), time.millis());
+                        if grabbed || dark {
                             if !suppressed_keys.contains(&keysym) {
                                 suppressed_keys.push(keysym);
                             }
-                            return FilterResult::Intercept(KeyAction::None);
+                            return FilterResult::Intercept(None);
                         }
-                        let action = process_keyboard_shortcut(*modifiers, keysym);
-
-                        if action.is_some() {
-                            suppressed_keys.push(keysym);
-                        }
-
-                        action
-                            .map(FilterResult::Intercept)
-                            .unwrap_or(FilterResult::Forward)
+                        let Some(vt) = vt_switch(keysym) else {
+                            return FilterResult::Forward;
+                        };
+                        suppressed_keys.push(keysym);
+                        FilterResult::Intercept(Some(vt))
                     } else {
                         state_.grab_release(keysym, time.millis());
                         let suppressed = suppressed_keys.contains(&keysym);
                         if suppressed {
                             suppressed_keys.retain(|k| *k != keysym);
-                            FilterResult::Intercept(KeyAction::None)
+                            FilterResult::Intercept(None)
                         } else {
                             FilterResult::Forward
                         }
                     }
                 },
             )
-            .unwrap_or(KeyAction::None);
+            .flatten();
 
         self.suppressed_keys = suppressed_keys;
-        action
+        vt
     }
 
     fn touch_location_transformed<B: InputBackend, E: AbsolutePositionEvent<B>>(
@@ -506,8 +479,9 @@ impl<BackendData: Backend + 'static> State<BackendData> {
     /// timers (the notifier itself keeps inhibited seats from idling).
     /// Returns whether every output is off, the dark: there input reaches
     /// no client and is not activity, so a touch in a pocket neither lands
-    /// nor keeps the session awake. Grabbed accelerators still reach their
-    /// owner, so the shell can turn the outputs back on with the power key.
+    /// nor keeps the session awake. Hardware keys' accelerators still reach
+    /// their owner, so the shell can turn the outputs back on with the power
+    /// key.
     pub(crate) fn note_input(&mut self) -> bool {
         let dark = self.is_dark();
         if !dark {
@@ -520,13 +494,8 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         let dark = self.note_input();
         match event {
             InputEvent::Keyboard { event, .. } => {
-                let action = self.keyboard_key_to_action::<I>(event, dark);
-                // TODO Separate for different backends e.g. VtSwitch
-                match action {
-                    KeyAction::VtSwitch(_)
-                    | KeyAction::None
-                    | KeyAction::Quit
-                    | KeyAction::Run(_) => self.process_common_key_action(action),
+                if let Some(vt) = self.on_key::<I>(event, dark) {
+                    self.backend_data.change_vt(vt);
                 }
             }
             // In the dark, nothing new starts. A touch whose down was
@@ -669,38 +638,34 @@ impl<BackendData: Backend + 'static> State<BackendData> {
     }
 }
 
-/// Possible results of a keyboard action
-#[derive(Debug)]
-pub(crate) enum KeyAction {
-    /// Quit the compositor
-    Quit,
-    /// Trigger a vt-switch
-    VtSwitch(i32),
-    /// run a command
-    Run(String),
-    /// Do nothing more
-    None,
+/// `keysym` as if Caps Lock, on if `caps_lock`, were off: it swaps a
+/// letter's case, held Shift included.
+fn without_caps_lock(keysym: Keysym, caps_lock: bool) -> Keysym {
+    let Some(c) = keysym.key_char().filter(|_| caps_lock) else {
+        return keysym;
+    };
+    let swapped = if c.is_lowercase() {
+        c.to_uppercase().next()
+    } else {
+        c.to_lowercase().next()
+    };
+    match swapped {
+        Some(swapped) if swapped != c => Keysym::from_char(swapped),
+        _ => keysym,
+    }
 }
 
-fn process_keyboard_shortcut(modifiers: ModifiersState, keysym: Keysym) -> Option<KeyAction> {
-    if modifiers.ctrl && modifiers.alt && keysym == Keysym::BackSpace
-        || modifiers.logo && keysym == Keysym::q
-    {
-        // ctrl+alt+backspace = quit
-        // logo + q = quit
-        Some(KeyAction::Quit)
-    } else if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&keysym.raw())
-    {
-        // VTSwitch
-        Some(KeyAction::VtSwitch(
-            (keysym.raw() - keysyms::KEY_XF86Switch_VT_1 + 1) as i32,
-        ))
-    } else if modifiers.logo && keysym == Keysym::Return {
-        // run terminal
-        Some(KeyAction::Run("weston-terminal".into()))
-    } else {
-        None
-    }
+/// Whether `keysym` is one of the XF86 ones: the power, volume and media
+/// keys, rather than what is typed.
+fn is_hardware_key(keysym: Keysym) -> bool {
+    (0x1008_0000..=0x1008_ffff).contains(&keysym.raw())
+}
+
+/// The VT `keysym` switches to, if it is a VT switch.
+fn vt_switch(keysym: Keysym) -> Option<i32> {
+    (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12)
+        .contains(&keysym.raw())
+        .then(|| (keysym.raw() - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,6 +843,40 @@ impl<BackendData: Backend + 'static> TouchGrab<State<BackendData>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_lock_makes_no_difference() {
+        // Pressed with Caps Lock on, a letter comes as the capital, and
+        // with Shift too as the small one.
+        for (sym, plain) in [
+            (Keysym::D, Keysym::d),
+            (Keysym::d, Keysym::D),
+            (Keysym::Adiaeresis, Keysym::adiaeresis),
+            (Keysym::_1, Keysym::_1),
+            (Keysym::Tab, Keysym::Tab),
+            (Keysym::XF86_AudioRaiseVolume, Keysym::XF86_AudioRaiseVolume),
+        ] {
+            assert_eq!(without_caps_lock(sym, true), plain);
+            assert_eq!(without_caps_lock(sym, false), sym);
+        }
+    }
+
+    #[test]
+    fn only_hardware_keys_work_in_the_dark() {
+        for name in ["XF86PowerOff", "XF86AudioLowerVolume", "XF86AudioPlay"] {
+            assert!(is_hardware_key(xkb::keysym_from_name(name, 0)), "{name}");
+        }
+        for sym in [Keysym::d, Keysym::Tab, Keysym::BackSpace, Keysym::F1] {
+            assert!(!is_hardware_key(sym), "{sym:?}");
+        }
+    }
+
+    #[test]
+    fn vt_switches_are_the_twelve_switch_keysyms() {
+        assert_eq!(vt_switch(Keysym::XF86_Switch_VT_1), Some(1));
+        assert_eq!(vt_switch(Keysym::XF86_Switch_VT_12), Some(12));
+        assert_eq!(vt_switch(Keysym::F1), None);
+    }
 
     #[test]
     fn bottom_edge_classifies_upward_swipe_vs_horizontal_or_tap() {

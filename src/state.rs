@@ -343,6 +343,7 @@ impl<BackendData: Backend + 'static> State<BackendData> {
         XdgDialogState::new::<Self>(&dh);
         let idle_notifier_state = IdleNotifierState::new(&dh, event_loop.handle());
         IdleInhibitManagerState::new::<Self>(&dh);
+        crate::handlers::user_activity::init_user_activity::<Self>(&dh);
         let output_power = OutputPowerManagerState::new::<Self>(&dh);
         SecurityContextState::new::<Self, _>(&dh, client_is_unrestricted);
         let output_capture_source_state =

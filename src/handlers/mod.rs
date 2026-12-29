@@ -17,6 +17,7 @@ pub mod session_lock;
 pub mod shell_surface;
 pub mod shm;
 pub mod thumbnail_view;
+pub mod user_activity;
 pub mod virtual_keyboard;
 pub mod xdg_activation;
 pub mod xdg_dialog;

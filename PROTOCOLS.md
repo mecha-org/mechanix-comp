@@ -76,6 +76,7 @@ Restricted: hidden from sandboxed clients (connected through `security-context-v
 | `mx-foreign-toplevel-info-v1` | ✅ | 1 / 1 | ❌ | ✅ | pid and modal hint per wlr toplevel handle |
 | `mx-thumbnail-view-v1` | ✅ | 1 / 1 | ❌ | ✅ | live toplevel thumbnails drawn onto the shell's layer surfaces |
 | `mx-accelerators-v1` | ✅ | 1 / 1 | ❌ | ✅ | shell accelerator grabs (compositor-side repeat 400/120 ms, capped at 10 s); derived from Purism's `phosh_private`, under its notice |
+| `mx-user-activity-v1` | ✅ | 1 / 1 | ❌ | ✅ | the shell reports input the compositor doesn't get (gamepads), which counts as the seat's own |
 
 ## Missing
 
